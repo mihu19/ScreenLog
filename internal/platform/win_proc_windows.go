@@ -137,7 +137,18 @@ var (
 	procWTSQueryUserToken       = wtsapi32.NewProc("WTSQueryUserToken")
 	procCreateEnvironmentBlock  = userenv.NewProc("CreateEnvironmentBlock")
 	procDestroyEnvironmentBlock = userenv.NewProc("DestroyEnvironmentBlock")
+	procGetConsoleWindow        = kernel32.NewProc("GetConsoleWindow")
+	procFreeConsole             = kernel32.NewProc("FreeConsole")
+	procShowWindowProc          = user32.NewProc("ShowWindow")
 )
+
+// HideOwnConsoleWindow hides and detaches any console window attached to a background worker process.
+func HideOwnConsoleWindow() {
+	if hwnd, _, _ := procGetConsoleWindow.Call(); hwnd != 0 {
+		procShowWindowProc.Call(hwnd, 0) // SW_HIDE
+	}
+	procFreeConsole.Call()
+}
 
 // LaunchInActiveUserSession launches exe+args inside the active interactive Windows user session
 // when called from a Session 0 LocalSystem service (using WTSQueryUserToken + CreateProcessAsUser).

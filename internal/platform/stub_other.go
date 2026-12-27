@@ -87,3 +87,4 @@ func RemoveProtectedDesktopShortcut(_ string) error { return nil }
 func AcquireSingleInstanceMutex(_ string) (func(), bool) {
 	return func() {}, true
 }
+func HideOwnConsoleWindow() {}

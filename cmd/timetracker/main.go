@@ -310,6 +310,7 @@ func cmdDaemon(args []string) error {
 	if platform.IsWindowsService() {
 		return runMainService(*dataDir)
 	}
+	platform.HideOwnConsoleWindow()
 	return runDaemonCore(context.Background(), *dataDir, false, *fromWatchdog)
 }
 
@@ -453,6 +454,7 @@ func cmdAgent(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	platform.HideOwnConsoleWindow()
 
 	// Ensure only one session agent runs per interactive desktop session.
 	releaseMutex, ok := platform.AcquireSingleInstanceMutex(`Local\ScreenLogSessionAgent`)
@@ -556,6 +558,7 @@ func cmdWatchdog(args []string) error {
 	if platform.IsWindowsService() {
 		return runWatchdogService(*dataDir)
 	}
+	platform.HideOwnConsoleWindow()
 
 	cfgMgr, err := config.Load(*dataDir)
 	if err != nil {
