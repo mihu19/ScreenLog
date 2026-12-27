@@ -49,10 +49,10 @@ function New-ProtectedDesktopShortcut {
 
     Set-ItemProperty -Path $ShortcutPath -Name IsReadOnly -Value $true -ErrorAction SilentlyContinue
     if ($ServiceMode) {
-        & icacls $ShortcutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" /deny "Users:(D,DC,WD,AD,WEA,WA,WDAC,WO)" | Out-Null
+        & icacls $ShortcutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" | Out-Null
     } else {
         $Acct = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
-        & icacls $ShortcutPath /deny "${Acct}:(D,WD,WEA,WA)" | Out-Null
+        & icacls $ShortcutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "${Acct}:(RX)" | Out-Null
     }
 }
 
@@ -126,8 +126,8 @@ if (-not (Test-Path (Join-Path $DataDir "config.json"))) {
 }
 
 Write-Host "[3/6] Locking NTFS ACLs to prevent standard-user tampering..." -ForegroundColor Cyan
-& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" /T | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T | Out-Null
 
 Write-Host "[4/6] Pinning protected ScreenLog shortcut to Public Desktop..." -ForegroundColor Cyan
 $PublicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")

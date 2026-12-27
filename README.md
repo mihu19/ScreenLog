@@ -79,7 +79,7 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 | **Data & DB Location** | `C:\ProgramData\TimeTracker` | `<InstallFolder>\data` |
 | **Auto-Start** | `LocalSystem` Windows Services (`Automatic`) + logon task | Current-user Registry `Run` key |
 | **Tamper Resistance** | Locked NTFS ACLs, locked service DACLs, paired self-healing services | Hardened process DACLs + paired watchdog auto-respawn |
-| **Desktop Shortcut** | Pinned to Public Desktop (`ScreenLog.lnk`), Deny-Delete ACL + 5s auto-restore | Pinned to User Desktop (`ScreenLog.lnk`), Deny-Delete ACL + 5s auto-restore |
+| **Desktop Shortcut** | Pinned to Public Desktop (`ScreenLog.lnk`), Read-Only `(RX)` ACL + 5s auto-restore | Pinned to User Desktop (`ScreenLog.lnk`), Read-Only `(RX)` ACL + 5s auto-restore |
 | **Uninstall Protection** | Master Password + Admin required | Master Password required |
 
 ---
@@ -88,7 +88,7 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 
 ### Local Minimal Desktop GUI (`ScreenLog` Desktop Shortcut)
 Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the native minimal dark-mode GUI (`screenlog-gui.exe`, zero console window, `< 6 MB` RAM):
-- **Protected & Unremovable:** Hardened with `ReadOnly` + NTFS Deny-Delete ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`). If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
+- **Protected & Unremovable:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
 - **Minimal Interface:** Unlock with your Master Password to view 24h Active/Idle totals, live foreground activity, top apps, top websites, pause/resume controls, and a one-click **Web UI** button to open the full browser dashboard.
 
 ### Full Web Dashboard
