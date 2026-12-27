@@ -137,7 +137,22 @@ try {
         & icacls "$TargetDir\*" /reset /T 2>$null | Out-Null
     }
 
-    Write-Host "[4/4] Restarting ScreenLog..." -ForegroundColor Cyan
+    Write-Host "[4/4] Refreshing silent logon task and restarting ScreenLog..." -ForegroundColor Cyan
+    $InstalledGuiExe = Join-Path $TargetDir "screenlog-gui.exe"
+    if ($PortableUserMode) {
+        if (Test-Path $InstalledGuiExe) {
+            Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "TimeTracker" -Value "`"$InstalledGuiExe`" --start --data-dir `"$ActiveDataDir`""
+        }
+    } else {
+        if (Test-Path $InstalledGuiExe) {
+            $Action = New-ScheduledTaskAction -Execute $InstalledGuiExe -Argument "--agent --data-dir `"$ActiveDataDir`""
+            $Trigger = New-ScheduledTaskTrigger -AtLogOn
+            $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+            $Principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+            Register-ScheduledTask -TaskName "TimeTrackerSessionAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+        }
+    }
+
     & $InstalledExe start --data-dir $ActiveDataDir
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to restart ScreenLog after update."

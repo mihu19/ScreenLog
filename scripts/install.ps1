@@ -79,7 +79,11 @@ if ($PortableUserMode) {
     }
 
     $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    $CmdVal = "`"$SourceExe`" start --data-dir `"$LocalData`""
+    if (Test-Path $SourceGuiExe) {
+        $CmdVal = "`"$SourceGuiExe`" --start --data-dir `"$LocalData`""
+    } else {
+        $CmdVal = "`"$SourceExe`" start --data-dir `"$LocalData`""
+    }
     Set-ItemProperty -Path $RunKey -Name "TimeTracker" -Value $CmdVal
 
     $DesktopPath = [Environment]::GetFolderPath("Desktop")
@@ -150,8 +154,12 @@ Write-Host "[5/6] Registering paired LocalSystem Windows Services (TimeTrackerSv
 & $InstalledExe install-service --data-dir $DataDir
 if ($LASTEXITCODE -ne 0) { throw "Service registration failed." }
 
-Write-Host "[6/6] Registering Task Scheduler logon fallback for interactive session agent..." -ForegroundColor Cyan
-$Action = New-ScheduledTaskAction -Execute $InstalledExe -Argument "agent --data-dir `"$DataDir`""
+Write-Host "[6/6] Registering silent Task Scheduler logon fallback for interactive session agent..." -ForegroundColor Cyan
+if (Test-Path $InstalledGuiExe) {
+    $Action = New-ScheduledTaskAction -Execute $InstalledGuiExe -Argument "--agent --data-dir `"$DataDir`""
+} else {
+    $Action = New-ScheduledTaskAction -Execute $InstalledExe -Argument "agent --data-dir `"$DataDir`""
+}
 $Trigger = New-ScheduledTaskTrigger -AtLogOn
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
