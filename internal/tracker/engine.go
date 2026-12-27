@@ -224,6 +224,13 @@ func (e *Engine) HandleSnapshot(snap AgentSnapshot) {
 	if win.ProcessName == "" {
 		return
 	}
+	// Never record the ScreenLog viewer itself in app usage or sessions.
+	if strings.EqualFold(win.ProcessName, "screenlog-gui.exe") {
+		if e.current != nil && !e.current.isIdle {
+			e.closeCurrentLocked(now)
+		}
+		return
+	}
 
 	// 2. Native OS browser tab URL & page title extraction via Windows UI Automation (zero extensions).
 	urlStr := ""

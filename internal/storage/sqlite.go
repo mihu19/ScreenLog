@@ -412,7 +412,7 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 			COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0) AS idle_sec,
 			COUNT(*) AS sess_cnt
 		FROM activity_sessions
-		WHERE start_time >= datetime('now', ?)
+		WHERE start_time >= datetime('now', ?) AND LOWER(process_name) != 'screenlog-gui.exe'
 		GROUP BY day
 		ORDER BY day DESC`, modifier)
 	if err != nil {
@@ -440,7 +440,7 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		_ = s.db.QueryRow(`
 			SELECT process_name
 			FROM activity_sessions
-			WHERE substr(start_time, 1, 10) = ? AND is_idle = 0
+			WHERE substr(start_time, 1, 10) = ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
 			GROUP BY process_name
 			ORDER BY SUM(duration_seconds) DESC
 			LIMIT 1`, day).Scan(&topProc)
@@ -474,7 +474,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 			COUNT(*) AS sess_cnt,
 			MAX(window_title) AS sample_title
 		FROM activity_sessions
-		WHERE is_idle = 0 AND start_time >= ? AND start_time <= ?
+		WHERE is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
 		GROUP BY process_name
 		ORDER BY total_sec DESC
 		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
@@ -599,7 +599,7 @@ func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySe
 		SELECT id, start_time, end_time, duration_seconds, process_name, executable_path,
 		       window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
 		FROM activity_sessions
-		WHERE start_time >= ? AND start_time <= ?
+		WHERE LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
 		ORDER BY start_time DESC, id DESC
 		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
 	if err != nil {
