@@ -9,7 +9,25 @@ import (
 	"time"
 )
 
-const localGUIHeader = "X-ScreenLog-GUI"
+const (
+	localGUIHeader   = "X-ScreenLog-GUI"
+	sqliteTimeLayout = "2006-01-02 15:04:05"
+)
+
+// DisplayTZ is fixed UTC+2 for all timestamps displayed in the ScreenLog GUI.
+var DisplayTZ = time.FixedZone("UTC+2", 2*3600)
+
+// FormatUTCPlus2 converts a stored UTC timestamp string ("2006-01-02 15:04:05") to UTC+2.
+func FormatUTCPlus2(utcStr string) string {
+	if utcStr == "" {
+		return ""
+	}
+	t, err := time.ParseInLocation(sqliteTimeLayout, utcStr, time.UTC)
+	if err != nil {
+		return utcStr
+	}
+	return t.In(DisplayTZ).Format(sqliteTimeLayout)
+}
 
 // Client communicates with the local ScreenLog daemon over loopback HTTP.
 // No browser UI is used and no password is needed to view local activity data.
@@ -67,6 +85,7 @@ type AppItem struct {
 	SessionCount    int64   `json:"session_count"`
 	Percentage      float64 `json:"percentage"`
 	LastWindowTitle string  `json:"last_window_title"`
+	LastUsed        string  `json:"last_used"`
 }
 
 type DomainItem struct {
@@ -183,7 +202,7 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 		Domains:        domainsResp.Domains,
 		Browser:        browserResp.Events,
 		Sessions:       sessionsResp.Sessions,
-		UpdatedAt:      time.Now(),
+		UpdatedAt:      time.Now().In(DisplayTZ),
 	}
 
 	for _, d := range dailyResp.Days {

@@ -5,6 +5,7 @@ package gui
 import (
 	"fmt"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,8 +115,11 @@ const (
 	wmSetCursor     = 0x0020
 	wmGetMinMaxInfo = 0x0024
 	wmSetFont       = 0x0030
+	wmNotify        = 0x004E
 	wmCommand       = 0x0111
 	wmTimer         = 0x0113
+
+	lvnColumnClick = -108
 	wmCtlColorEdit  = 0x0133
 	wmMouseMove     = 0x0200
 	wmLButtonUp     = 0x0202
@@ -264,6 +268,23 @@ type lvItemW struct {
 	IGroup     int32
 }
 
+type nmHdr struct {
+	HWndFrom uintptr
+	IDFrom   uintptr
+	Code     int32
+}
+
+type nmListView struct {
+	Hdr       nmHdr
+	IItem     int32
+	ISubItem  int32
+	UNewState uint32
+	UOldState uint32
+	UChanged  uint32
+	PtAction  winPoint
+	LParam    uintptr
+}
+
 type uiHitBox struct {
 	id   string
 	rect winRect
@@ -305,12 +326,14 @@ type explorerWindow struct {
 	curArrow uintptr
 	curHand  uintptr
 
-	mu         sync.Mutex
-	activeNav  string
-	rangeDays  int
-	searchText string
-	snap       *ExplorerSnapshot
-	itemCount  int
+	mu          sync.Mutex
+	activeNav   string
+	rangeDays   int
+	appSortBy   string // "time", "date", "name", "sessions"
+	appSortDesc bool
+	searchText  string
+	snap        *ExplorerSnapshot
+	itemCount   int
 
 	currentColCount int
 	renderedNav     string
@@ -347,12 +370,14 @@ func Run(bindAddr string) error {
 	curHand, _, _ := procLoadCursorW.Call(0, idcHand)
 
 	app := &explorerWindow{
-		client:    NewClient(bindAddr),
-		dpi:       96,
-		curArrow:  curArrow,
-		curHand:   curHand,
-		activeNav: "overview",
-		rangeDays: 7,
+		client:      NewClient(bindAddr),
+		dpi:         96,
+		curArrow:    curArrow,
+		curHand:     curHand,
+		activeNav:   "overview",
+		rangeDays:   7,
+		appSortBy:   "time",
+		appSortDesc: true,
 	}
 	activeWin = app
 
@@ -599,19 +624,33 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 	switch nav {
 	case "overview":
 		return []colSpec{
-			{title: "Date (UTC)", width: a.s(120)},
+			{title: "Date (UTC+2)", width: a.s(120)},
 			{title: "Active Time", width: a.s(120), right: true},
 			{title: "Idle Time", width: a.s(110), right: true},
 			{title: "Top Application", width: a.s(260)},
 			{title: "Browser Tabs", width: a.s(110), right: true},
 		}
 	case "apps":
+		a.mu.Lock()
+		sortBy := a.appSortBy
+		sortDesc := a.appSortDesc
+		a.mu.Unlock()
+		arrow := func(col string) string {
+			if sortBy != col {
+				return ""
+			}
+			if sortDesc {
+				return " v"
+			}
+			return " ^"
+		}
 		return []colSpec{
-			{title: "Application", width: a.s(180)},
-			{title: "Active Time", width: a.s(110), right: true},
-			{title: "Share", width: a.s(75), right: true},
-			{title: "Sessions", width: a.s(80), right: true},
-			{title: "Recent Window Title", width: a.s(360)},
+			{title: "Application" + arrow("name"), width: a.s(165)},
+			{title: "Active Time" + arrow("time"), width: a.s(105), right: true},
+			{title: "Share", width: a.s(70), right: true},
+			{title: "Sessions" + arrow("sessions"), width: a.s(78), right: true},
+			{title: "Last Used (UTC+2)" + arrow("date"), width: a.s(155)},
+			{title: "Recent Window Title", width: a.s(240)},
 		}
 	case "domains":
 		return []colSpec{
@@ -621,7 +660,7 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 		}
 	case "browser":
 		return []colSpec{
-			{title: "Time (UTC)", width: a.s(145)},
+			{title: "Time (UTC+2)", width: a.s(145)},
 			{title: "Browser", width: a.s(85)},
 			{title: "Page Title", width: a.s(260)},
 			{title: "URL", width: a.s(310)},
@@ -629,7 +668,7 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 		}
 	case "sessions":
 		return []colSpec{
-			{title: "Start (UTC)", width: a.s(145)},
+			{title: "Start (UTC+2)", width: a.s(145)},
 			{title: "Duration", width: a.s(90), right: true},
 			{title: "Process", width: a.s(150)},
 			{title: "Window / Tab Title", width: a.s(270)},
@@ -746,18 +785,45 @@ func (a *explorerWindow) populateListView() {
 			row++
 		}
 	case "apps":
+		a.mu.Lock()
+		sortBy := a.appSortBy
+		sortDesc := a.appSortDesc
+		a.mu.Unlock()
+
+		apps := make([]AppItem, 0, len(snap.Apps))
 		for _, item := range snap.Apps {
 			if strings.EqualFold(item.ProcessName, "screenlog-gui.exe") {
 				continue
 			}
-			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle) {
+			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle, FormatUTCPlus2(item.LastUsed)) {
 				continue
 			}
+			apps = append(apps, item)
+		}
+		sort.SliceStable(apps, func(i, j int) bool {
+			var less bool
+			switch sortBy {
+			case "date":
+				less = apps[i].LastUsed < apps[j].LastUsed
+			case "name":
+				less = strings.ToLower(apps[i].ProcessName) < strings.ToLower(apps[j].ProcessName)
+			case "sessions":
+				less = apps[i].SessionCount < apps[j].SessionCount
+			default: // "time"
+				less = apps[i].TotalSeconds < apps[j].TotalSeconds
+			}
+			if sortDesc {
+				return !less
+			}
+			return less
+		})
+		for _, item := range apps {
 			a.addListRow(row, []string{
 				item.ProcessName,
 				FormatDuration(item.TotalSeconds),
 				fmt.Sprintf("%.1f%%", item.Percentage),
 				strconv.FormatInt(item.SessionCount, 10),
+				FormatUTCPlus2(item.LastUsed),
 				item.LastWindowTitle,
 			})
 			row++
@@ -776,7 +842,8 @@ func (a *explorerWindow) populateListView() {
 		}
 	case "browser":
 		for _, ev := range snap.Browser {
-			if !matchesSearch(q, ev.Browser, ev.PageTitle, ev.URL, ev.Domain) {
+			ts := FormatUTCPlus2(ev.Timestamp)
+			if !matchesSearch(q, ts, ev.Browser, ev.PageTitle, ev.URL, ev.Domain) {
 				continue
 			}
 			mode := "Normal"
@@ -784,7 +851,7 @@ func (a *explorerWindow) populateListView() {
 				mode = "Private"
 			}
 			a.addListRow(row, []string{
-				ev.Timestamp,
+				ts,
 				ev.Browser,
 				ev.PageTitle,
 				ev.URL,
@@ -797,7 +864,8 @@ func (a *explorerWindow) populateListView() {
 			if strings.EqualFold(sess.ProcessName, "screenlog-gui.exe") {
 				continue
 			}
-			if !matchesSearch(q, sess.ProcessName, sess.WindowTitle, sess.Domain) {
+			ts := FormatUTCPlus2(sess.StartTime)
+			if !matchesSearch(q, ts, sess.ProcessName, sess.WindowTitle, sess.Domain) {
 				continue
 			}
 			procName := sess.ProcessName
@@ -805,7 +873,7 @@ func (a *explorerWindow) populateListView() {
 				procName = "(Idle)"
 			}
 			a.addListRow(row, []string{
-				sess.StartTime,
+				ts,
 				FormatDuration(sess.DurationSeconds),
 				procName,
 				sess.WindowTitle,
@@ -841,7 +909,25 @@ func (a *explorerWindow) handleClick(id string) {
 		a.setRangeDays(7)
 	case id == "cmd:days30":
 		a.setRangeDays(30)
+	case id == "cmd:sort_time":
+		a.setAppSort("time")
+	case id == "cmd:sort_date":
+		a.setAppSort("date")
 	}
+}
+
+func (a *explorerWindow) setAppSort(col string) {
+	a.mu.Lock()
+	if a.appSortBy == col {
+		a.appSortDesc = !a.appSortDesc
+	} else {
+		a.appSortBy = col
+		a.appSortDesc = (col != "name")
+	}
+	a.mu.Unlock()
+	a.renderedNav = "" // force column header arrow refresh
+	a.populateListView()
+	procInvalidateRect.Call(a.hwnd, 0, 0)
 }
 
 func (a *explorerWindow) setRangeDays(d int) {
@@ -883,6 +969,30 @@ func explorerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			procSetTextColor.Call(wParam, colText)
 			procSetBkColor.Call(wParam, colWhite)
 			return app.whiteBrush
+		}
+
+	case wmNotify:
+		if lParam != 0 {
+			hdr := (*nmHdr)(unsafe.Pointer(lParam))
+			if hdr.HWndFrom == app.listView && hdr.Code == lvnColumnClick {
+				nmlv := (*nmListView)(unsafe.Pointer(lParam))
+				app.mu.Lock()
+				isApps := app.activeNav == "apps"
+				app.mu.Unlock()
+				if isApps {
+					switch nmlv.ISubItem {
+					case 0:
+						app.setAppSort("name")
+					case 1, 2:
+						app.setAppSort("time")
+					case 3:
+						app.setAppSort("sessions")
+					case 4:
+						app.setAppSort("date")
+					}
+				}
+				return 0
+			}
 		}
 
 	case wmCommand:
@@ -1098,7 +1208,36 @@ func (a *explorerWindow) paint() {
 
 	bx = a.drawToolbarBtn(memDC, "cmd:days1", "Today", bx, by, a.s(58), bh, days == 1)
 	bx = a.drawToolbarBtn(memDC, "cmd:days7", "7 Days", bx, by, a.s(62), bh, days == 7)
-	a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
+	bx = a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
+
+	if nav == "apps" {
+		a.mu.Lock()
+		sortBy := a.appSortBy
+		sortDesc := a.appSortDesc
+		a.mu.Unlock()
+
+		a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
+		bx += a.s(10)
+
+		timeLbl := "Sort: Time"
+		if sortBy == "time" {
+			if sortDesc {
+				timeLbl = "Sort: Time v"
+			} else {
+				timeLbl = "Sort: Time ^"
+			}
+		}
+		dateLbl := "Sort: Date"
+		if sortBy == "date" {
+			if sortDesc {
+				dateLbl = "Sort: Date v"
+			} else {
+				dateLbl = "Sort: Date ^"
+			}
+		}
+		bx = a.drawToolbarBtn(memDC, "cmd:sort_time", timeLbl, bx, by, a.s(92), bh, sortBy == "time")
+		a.drawToolbarBtn(memDC, "cmd:sort_date", dateLbl, bx, by, a.s(92), bh, sortBy == "date")
+	}
 
 	// Right-side live status pill
 	pillText := "Offline"
@@ -1231,11 +1370,11 @@ func (a *explorerWindow) paint() {
 	}
 	a.drawText(memDC, leftStat, winRect{a.s(12), bodyBot, w - a.s(190), h}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
-	rightStat := "Local Desktop Only"
+	rightStat := "UTC+2"
 	if snap != nil && snap.Online {
-		rightStat = "Updated " + snap.UpdatedAt.Format("15:04:05")
+		rightStat = "Updated " + snap.UpdatedAt.Format("15:04:05") + " (UTC+2)"
 	}
-	a.drawText(memDC, rightStat, winRect{w - a.s(185), bodyBot, w - a.s(12), h}, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
+	a.drawText(memDC, rightStat, winRect{w - a.s(215), bodyBot, w - a.s(12), h}, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
 
 	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, srcCopy)
 }
