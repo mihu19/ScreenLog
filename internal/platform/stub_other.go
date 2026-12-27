@@ -84,3 +84,6 @@ func EnsureProtectedDesktopShortcut(_, _, _, _ string, _ bool) (bool, error) {
 	return false, nil
 }
 func RemoveProtectedDesktopShortcut(_ string) error { return nil }
+func AcquireSingleInstanceMutex(_ string) (func(), bool) {
+	return func() {}, true
+}

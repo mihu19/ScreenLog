@@ -159,7 +159,7 @@ func LaunchInActiveUserSession(exe string, cmdLine string) (int, error) {
 		userToken,
 		windows.MAXIMUM_ALLOWED,
 		nil,
-		windows.SecurityIdentification,
+		windows.SecurityImpersonation,
 		windows.TokenPrimary,
 		&primaryToken,
 	)
@@ -211,4 +211,26 @@ func LaunchInActiveUserSession(exe string, cmdLine string) (int, error) {
 	_ = windows.CloseHandle(pi.Thread)
 	_ = windows.CloseHandle(pi.Process)
 	return int(pi.ProcessId), nil
+}
+
+// AcquireSingleInstanceMutex acquires a named Windows mutex so only one session agent
+// runs per interactive user desktop. Returns (releaseFn, true) if acquired, or (nil, false) if already held.
+func AcquireSingleInstanceMutex(name string) (func(), bool) {
+	ptr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, true
+	}
+	h, err := windows.CreateMutex(nil, false, ptr)
+	if err != nil {
+		if err == windows.ERROR_ALREADY_EXISTS {
+			if h != 0 {
+				_ = windows.CloseHandle(h)
+			}
+			return nil, false
+		}
+		return nil, true
+	}
+	return func() {
+		_ = windows.CloseHandle(h)
+	}, true
 }
