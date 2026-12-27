@@ -18,6 +18,7 @@ import (
 
 	"timetracker/internal/auth"
 	"timetracker/internal/config"
+	"timetracker/internal/gui"
 	"timetracker/internal/ipc"
 	"timetracker/internal/platform"
 	"timetracker/internal/storage"
@@ -67,6 +68,8 @@ func main() {
 		err = cmdService(args)
 	case "status":
 		err = cmdStatus(args)
+	case "gui":
+		err = cmdGUI(args)
 	case "report":
 		err = cmdReport(args)
 	case "export":
@@ -119,6 +122,7 @@ Setup & Lifecycle:
   uninstall-service   Stop & remove Windows Services (Master Password + Admin required)
 
 Inspection & Export (Master Password required):
+  gui                 Open the minimal local desktop GUI window
   status              Show live daemon, watchdog, native browser UIA, and DB status
   report              Print daily summary, app usage, browser history, or tamper log
   export              Export logs as CSV or JSON (activity, browser, tamper, all)
@@ -392,6 +396,7 @@ func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fr
 	}()
 
 	exe, _ := os.Executable()
+	go startShortcutGuard(ctx, cfgMgr, store, exe, asService)
 
 	if asService {
 		go watchdog.SupervisePeerServiceAndAgent(ctx, cfgMgr, store, exe, engine.LastAgentHeartbeat)
@@ -886,8 +891,86 @@ func cmdUninstallService(args []string) error {
 	if err := platform.StopAndRemoveWindowsService(config.MainServiceName); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning removing main service: %v\n", err)
 	}
+	_ = platform.RemoveProtectedDesktopShortcut(platform.DesktopShortcutPath(true))
 	fmt.Println("Windows services stopped and removed.")
 	return nil
+}
+
+func cmdGUI(args []string) error {
+	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "Data directory")
+	bindOverride := fs.String("bind", "", "Override loopback bind address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	bindAddr := *bindOverride
+	if bindAddr == "" {
+		if cfgMgr, err := config.Load(*dataDir); err == nil {
+			bindAddr = cfgMgr.Get().BindAddr
+		} else {
+			bindAddr = config.DefaultBindAddr
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		guiExe := filepath.Join(filepath.Dir(exe), "screenlog-gui.exe")
+		if _, err := os.Stat(guiExe); err == nil {
+			_, err := platform.SpawnHiddenDetached(guiExe, "--bind", bindAddr)
+			return err
+		}
+	}
+	return gui.Run(bindAddr)
+}
+
+func startShortcutGuard(ctx context.Context, cfgMgr *config.Manager, store *storage.Store, exe string, serviceMode bool) {
+	shortcutPath := platform.DesktopShortcutPath(serviceMode)
+	if shortcutPath == "" || exe == "" {
+		return
+	}
+
+	resolveTarget := func() (string, string) {
+		cfg := cfgMgr.Get()
+		bind := cfg.BindAddr
+		if bind == "" {
+			bind = config.DefaultBindAddr
+		}
+		guiExe := filepath.Join(filepath.Dir(exe), "screenlog-gui.exe")
+		if _, err := os.Stat(guiExe); err == nil {
+			return guiExe, fmt.Sprintf("--bind %s", bind)
+		}
+		return exe, fmt.Sprintf("gui --bind %s", bind)
+	}
+
+	// Ensure shortcut exists immediately on startup (initial creation is not a tamper alert).
+	target, targetArgs := resolveTarget()
+	_, _ = platform.EnsureProtectedDesktopShortcut(
+		shortcutPath, target, targetArgs, "ScreenLog - Local Activity Monitor", serviceMode,
+	)
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c := cfgMgr.Get()
+			if watchdog.HasValidShutdownAuth(c.DataDir, c.InternalSecret) {
+				return
+			}
+			target, targetArgs = resolveTarget()
+			restored, err := platform.EnsureProtectedDesktopShortcut(
+				shortcutPath, target, targetArgs, "ScreenLog - Local Activity Monitor", serviceMode,
+			)
+			if err == nil && restored {
+				_ = store.LogTamperEvent(
+					"SHORTCUT_RESTORED",
+					"warning",
+					fmt.Sprintf("Protected Desktop shortcut (%s) was removed or altered and automatically restored", shortcutPath),
+				)
+			}
+		}
+	}
 }
 
 func fmtDur(sec int64) string {
