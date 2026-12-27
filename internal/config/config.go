@@ -212,3 +212,80 @@ func (m *Manager) saveLocked() error {
 	}
 	return nil
 }
+
+// AgentConfig contains only the non-sensitive loopback parameters needed by the
+// interactive desktop session agent (no password hash or SQLite path).
+type AgentConfig struct {
+	BindAddr       string `json:"bind_addr"`
+	InternalSecret string `json:"internal_secret"`
+	PollIntervalMs int    `json:"poll_interval_ms"`
+}
+
+func AgentConfigPath(exeDir string) string {
+	return filepath.Join(exeDir, "agent.json")
+}
+
+// WriteAgentConfig writes agent.json into exeDir (readable by Users:(RX) in Program Files)
+// so the non-elevated interactive desktop session agent can connect without reading ProgramData.
+func WriteAgentConfig(exeDir string, cfg Config) error {
+	if exeDir == "" {
+		return nil
+	}
+	ac := AgentConfig{
+		BindAddr:       cfg.BindAddr,
+		InternalSecret: cfg.InternalSecret,
+		PollIntervalMs: cfg.PollIntervalMs,
+	}
+	if ac.BindAddr == "" {
+		ac.BindAddr = DefaultBindAddr
+	}
+	if ac.PollIntervalMs < 500 {
+		ac.PollIntervalMs = DefaultPollIntervalMs
+	}
+	data, err := json.MarshalIndent(ac, "", "  ")
+	if err != nil {
+		return err
+	}
+	dst := AgentConfigPath(exeDir)
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(dst)
+		if err2 := os.Rename(tmp, dst); err2 != nil {
+			_ = os.Remove(tmp)
+			return err2
+		}
+	}
+	return nil
+}
+
+// LoadAgentConfig loads agent connection settings from agent.json next to the binary
+// or falls back to config.json in dataDir.
+func LoadAgentConfig(exeDir, dataDir string) (AgentConfig, error) {
+	if exeDir != "" {
+		if b, err := os.ReadFile(AgentConfigPath(exeDir)); err == nil {
+			var ac AgentConfig
+			if err := json.Unmarshal(b, &ac); err == nil && ac.InternalSecret != "" {
+				if ac.BindAddr == "" {
+					ac.BindAddr = DefaultBindAddr
+				}
+				if ac.PollIntervalMs < 500 {
+					ac.PollIntervalMs = DefaultPollIntervalMs
+				}
+				return ac, nil
+			}
+		}
+	}
+	mgr, err := Load(dataDir)
+	if err != nil {
+		return AgentConfig{}, err
+	}
+	c := mgr.Get()
+	return AgentConfig{
+		BindAddr:       c.BindAddr,
+		InternalSecret: c.InternalSecret,
+		PollIntervalMs: c.PollIntervalMs,
+	}, nil
+}
