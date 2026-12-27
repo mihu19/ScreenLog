@@ -202,8 +202,9 @@ func currentUserAccount() string {
 	return user
 }
 
-// LockShortcutFile hardens a Desktop .lnk file with ReadOnly and Deny-Delete NTFS ACLs
-// so it cannot be deleted, renamed, or overwritten from the Desktop.
+// LockShortcutFile hardens a Desktop .lnk file with ReadOnly and allow-only (RX) NTFS ACLs
+// (without explicit DENY ACEs, which break Windows ShellExecute .lnk launching) so standard
+// deletion/modification is blocked while double-clicking opens the shortcut cleanly.
 func LockShortcutFile(shortcutPath string, serviceMode bool) error {
 	p, err := windows.UTF16PtrFromString(shortcutPath)
 	if err != nil {
@@ -218,13 +219,15 @@ func LockShortcutFile(shortcutPath string, serviceMode bool) error {
 			"/grant:r", "SYSTEM:(F)",
 			"/grant:r", "Administrators:(F)",
 			"/grant:r", "Users:(RX)",
-			"/deny", "Users:(D,DC,WD,AD,WEA,WA,WDAC,WO)",
 		)
 	}
 	if acct := currentUserAccount(); acct != "" {
 		return runHiddenIcacls(
 			shortcutPath,
-			"/deny", fmt.Sprintf("%s:(D,WD,WEA,WA)", acct),
+			"/inheritance:r",
+			"/grant:r", "SYSTEM:(F)",
+			"/grant:r", "Administrators:(F)",
+			"/grant:r", fmt.Sprintf("%s:(RX)", acct),
 		)
 	}
 	return nil

@@ -4,7 +4,9 @@ package platform
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,7 +66,16 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 		t.Fatalf("expected restored=false when shortcut already exists")
 	}
 
-	// Direct removal should be blocked by ReadOnly + Deny-Delete ACL.
+	// Verify no explicit DENY ACE is present (DENY ACEs break Windows ShellExecute on .lnk files).
+	out, err := exec.Command("icacls", lnk).CombinedOutput()
+	if err != nil {
+		t.Fatalf("icacls query failed: %v", err)
+	}
+	if strings.Contains(strings.ToUpper(string(out)), "(DENY)") {
+		t.Fatalf("shortcut must not contain explicit DENY ACE (breaks ShellExecute): %s", string(out))
+	}
+
+	// Direct removal should be blocked by ReadOnly + allow-only (RX) ACL.
 	if err := os.Remove(lnk); err == nil {
 		t.Fatalf("expected direct os.Remove on locked shortcut to fail, but it succeeded")
 	}
