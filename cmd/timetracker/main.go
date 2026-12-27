@@ -647,7 +647,7 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-12s %-10s %-10s %-22s %-8s %-6s\n", "DATE (UTC)", "ACTIVE", "IDLE", "TOP APP", "TABS", "ALERTS")
+		fmt.Printf("%-12s %-10s %-10s %-22s %-8s %-6s\n", "DATE (UTC+2)", "ACTIVE", "IDLE", "TOP APP", "TABS", "ALERTS")
 		fmt.Println(strings.Repeat("-", 74))
 		for _, r := range rows {
 			fmt.Printf("%-12s %-10s %-10s %-22s %-8d %-6d\n",
@@ -658,32 +658,32 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-26s %-10s %-8s %-8s %s\n", "PROCESS", "ACTIVE", "SHARE", "SESS", "RECENT WINDOW")
-		fmt.Println(strings.Repeat("-", 88))
+		fmt.Printf("%-24s %-10s %-8s %-6s %-19s %s\n", "PROCESS", "ACTIVE", "SHARE", "SESS", "LAST USED (UTC+2)", "RECENT WINDOW")
+		fmt.Println(strings.Repeat("-", 104))
 		for _, r := range rows {
-			fmt.Printf("%-26s %-10s %6.1f%%  %-8d %s\n",
-				trunc(r.ProcessName, 25), fmtDur(r.TotalSeconds), r.Percentage, r.SessionCount, trunc(r.LastWindowTitle, 40))
+			fmt.Printf("%-24s %-10s %6.1f%%  %-6d %-19s %s\n",
+				trunc(r.ProcessName, 23), fmtDur(r.TotalSeconds), r.Percentage, r.SessionCount, storage.FormatDisplayTime(r.LastUsed), trunc(r.LastWindowTitle, 36))
 		}
 	case "browser":
 		rows, err := st.GetBrowserHistory(from, now.Add(time.Minute), *search, "", *limit, 0)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-19s %-8s %-11s %-28s %s\n", "TIME (UTC)", "BROWSER", "SOURCE", "TITLE", "URL")
+		fmt.Printf("%-19s %-8s %-11s %-28s %s\n", "TIME (UTC+2)", "BROWSER", "SOURCE", "TITLE", "URL")
 		fmt.Println(strings.Repeat("-", 102))
 		for _, r := range rows {
 			fmt.Printf("%-19s %-8s %-11s %-28s %s\n",
-				r.Timestamp, r.Browser, r.Source, trunc(r.PageTitle, 26), trunc(r.URL, 48))
+				storage.FormatDisplayTime(r.Timestamp), r.Browser, r.Source, trunc(r.PageTitle, 26), trunc(r.URL, 48))
 		}
 	case "tamper":
 		rows, err := st.GetTamperEvents(*limit)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-19s %-9s %-24s %s\n", "TIME (UTC)", "SEVERITY", "EVENT", "DETAILS")
+		fmt.Printf("%-19s %-9s %-24s %s\n", "TIME (UTC+2)", "SEVERITY", "EVENT", "DETAILS")
 		fmt.Println(strings.Repeat("-", 96))
 		for _, r := range rows {
-			fmt.Printf("%-19s %-9s %-24s %s\n", r.Timestamp, r.Severity, r.EventType, r.Details)
+			fmt.Printf("%-19s %-9s %-24s %s\n", storage.FormatDisplayTime(r.Timestamp), r.Severity, r.EventType, r.Details)
 		}
 	default:
 		return fmt.Errorf("unknown view %q (use summary, apps, browser, tamper)", *view)

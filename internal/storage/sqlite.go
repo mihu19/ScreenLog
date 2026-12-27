@@ -25,8 +25,23 @@ var schemaSQL string
 // SQLiteTimeFormat is UTC YYYY-MM-DD HH:MM:SS, directly comparable with SQLite datetime('now', '-30 days').
 const SQLiteTimeFormat = "2006-01-02 15:04:05"
 
+// DisplayZone is fixed UTC+2 used for all user-facing dates and timestamps.
+var DisplayZone = time.FixedZone("UTC+2", 2*3600)
+
 func FormatTime(t time.Time) string {
 	return t.UTC().Format(SQLiteTimeFormat)
+}
+
+// FormatDisplayTime converts a stored UTC SQLite timestamp into UTC+2.
+func FormatDisplayTime(utcStr string) string {
+	if utcStr == "" {
+		return ""
+	}
+	t, err := time.ParseInLocation(SQLiteTimeFormat, utcStr, time.UTC)
+	if err != nil {
+		return utcStr
+	}
+	return t.In(DisplayZone).Format(SQLiteTimeFormat)
 }
 
 // ExtractDomain extracts a normalized hostname from a URL string.
@@ -103,6 +118,7 @@ type AppUsageSummary struct {
 	SessionCount    int64   `json:"session_count"`
 	Percentage      float64 `json:"percentage"`
 	LastWindowTitle string  `json:"last_window_title"`
+	LastUsed        string  `json:"last_used"`
 }
 
 type DomainUsageSummary struct {
@@ -407,7 +423,7 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 
 	rows, err := s.db.Query(`
 		SELECT
-			substr(start_time, 1, 10) AS day,
+			substr(datetime(start_time, '+2 hours'), 1, 10) AS day,
 			COALESCE(SUM(CASE WHEN is_idle = 0 THEN duration_seconds ELSE 0 END), 0) AS active_sec,
 			COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0) AS idle_sec,
 			COUNT(*) AS sess_cnt
@@ -440,17 +456,17 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		_ = s.db.QueryRow(`
 			SELECT process_name
 			FROM activity_sessions
-			WHERE substr(start_time, 1, 10) = ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
+			WHERE substr(datetime(start_time, '+2 hours'), 1, 10) = ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
 			GROUP BY process_name
 			ORDER BY SUM(duration_seconds) DESC
 			LIMIT 1`, day).Scan(&topProc)
 		byDay[day].TopProcess = topProc
 
 		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM browser_events WHERE substr(timestamp, 1, 10) = ?`, day).Scan(&byDay[day].BrowserEvents)
+			SELECT COUNT(*) FROM browser_events WHERE substr(datetime(timestamp, '+2 hours'), 1, 10) = ?`, day).Scan(&byDay[day].BrowserEvents)
 
 		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM tamper_events WHERE substr(timestamp, 1, 10) = ?`, day).Scan(&byDay[day].TamperEventCnt)
+			SELECT COUNT(*) FROM tamper_events WHERE substr(datetime(timestamp, '+2 hours'), 1, 10) = ?`, day).Scan(&byDay[day].TamperEventCnt)
 	}
 
 	out := make([]DailySummary, 0, len(order))
@@ -472,7 +488,8 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 			process_name,
 			COALESCE(SUM(duration_seconds), 0) AS total_sec,
 			COUNT(*) AS sess_cnt,
-			MAX(window_title) AS sample_title
+			MAX(window_title) AS sample_title,
+			COALESCE(MAX(end_time), MAX(start_time), '') AS last_used
 		FROM activity_sessions
 		WHERE is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
 		GROUP BY process_name
@@ -487,7 +504,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 	var grandTotal int64
 	for rows.Next() {
 		var a AppUsageSummary
-		if err := rows.Scan(&a.ProcessName, &a.TotalSeconds, &a.SessionCount, &a.LastWindowTitle); err != nil {
+		if err := rows.Scan(&a.ProcessName, &a.TotalSeconds, &a.SessionCount, &a.LastWindowTitle, &a.LastUsed); err != nil {
 			return nil, err
 		}
 		grandTotal += a.TotalSeconds

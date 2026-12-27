@@ -258,14 +258,14 @@ func parseTimeRange(r *http.Request, defaultDays int) (time.Time, time.Time, int
 	now := time.Now().UTC()
 	from := now.AddDate(0, 0, -days)
 	if fromStr := r.URL.Query().Get("from"); fromStr != "" {
-		if t, err := time.Parse("2006-01-02", fromStr); err == nil {
+		if t, err := time.ParseInLocation("2006-01-02", fromStr, storage.DisplayZone); err == nil {
 			from = t.UTC()
 		}
 	}
 	to := now.Add(time.Minute)
 	if toStr := r.URL.Query().Get("to"); toStr != "" {
-		if t, err := time.Parse("2006-01-02", toStr); err == nil {
-			to = t.UTC().Add(24*time.Hour - time.Second)
+		if t, err := time.ParseInLocation("2006-01-02", toStr, storage.DisplayZone); err == nil {
+			to = t.Add(24*time.Hour - time.Second).UTC()
 		}
 	}
 	return from, to, days
