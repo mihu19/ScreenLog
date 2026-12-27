@@ -3,11 +3,8 @@ package gui
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -56,13 +53,12 @@ func (c *Client) getJSON(path string, out any) error {
 }
 
 type DailyItem struct {
-	Date           string `json:"date"`
-	ActiveSeconds  int64  `json:"active_seconds"`
-	IdleSeconds    int64  `json:"idle_seconds"`
-	SessionCount   int64  `json:"session_count"`
-	BrowserEvents  int64  `json:"browser_events"`
-	TopProcess     string `json:"top_process"`
-	TamperEventCnt int64  `json:"tamper_events"`
+	Date          string `json:"date"`
+	ActiveSeconds int64  `json:"active_seconds"`
+	IdleSeconds   int64  `json:"idle_seconds"`
+	SessionCount  int64  `json:"session_count"`
+	BrowserEvents int64  `json:"browser_events"`
+	TopProcess    string `json:"top_process"`
 }
 
 type AppItem struct {
@@ -101,18 +97,9 @@ type SessionItem struct {
 	TrackingSource  string `json:"tracking_source"`
 }
 
-type TamperItem struct {
-	ID        int64  `json:"id"`
-	Timestamp string `json:"timestamp"`
-	EventType string `json:"event_type"`
-	Severity  string `json:"severity"`
-	Details   string `json:"details"`
-}
-
 type ExplorerSnapshot struct {
 	Online         bool
 	Paused         bool
-	ServiceMode    bool
 	CurrentProcess string
 	CurrentTitle   string
 	CurrentURL     string
@@ -122,13 +109,11 @@ type ExplorerSnapshot struct {
 	DBSizeBytes    int64
 	SessionCount   int64
 	BrowserCount   int64
-	TamperCount    int64
 	Days           []DailyItem
 	Apps           []AppItem
 	Domains        []DomainItem
 	Browser        []BrowserItem
 	Sessions       []SessionItem
-	Tamper         []TamperItem
 	UpdatedAt      time.Time
 }
 
@@ -148,11 +133,7 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 			DBSizeBytes  int64 `json:"db_size_bytes"`
 			SessionCount int64 `json:"session_count"`
 			BrowserCount int64 `json:"browser_count"`
-			TamperCount  int64 `json:"tamper_count"`
 		} `json:"stats"`
-		Config struct {
-			ServiceMode bool `json:"service_mode"`
-		} `json:"config"`
 	}
 	if err := c.getJSON("/api/v1/status", &statusResp); err != nil {
 		return nil, err
@@ -187,15 +168,9 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 	}
 	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/sessions?days=%d&limit=300", days), &sessionsResp)
 
-	var tamperResp struct {
-		Events []TamperItem `json:"events"`
-	}
-	_ = c.getJSON("/api/v1/reports/tamper?limit=200", &tamperResp)
-
 	snap := &ExplorerSnapshot{
 		Online:         true,
 		Paused:         statusResp.Engine.Paused,
-		ServiceMode:    statusResp.Config.ServiceMode,
 		CurrentProcess: statusResp.Engine.CurrentProcess,
 		CurrentTitle:   statusResp.Engine.CurrentTitle,
 		CurrentURL:     statusResp.Engine.CurrentURL,
@@ -203,13 +178,11 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 		DBSizeBytes:    statusResp.Stats.DBSizeBytes,
 		SessionCount:   statusResp.Stats.SessionCount,
 		BrowserCount:   statusResp.Stats.BrowserCount,
-		TamperCount:    statusResp.Stats.TamperCount,
 		Days:           dailyResp.Days,
 		Apps:           appsResp.Apps,
 		Domains:        domainsResp.Domains,
 		Browser:        browserResp.Events,
 		Sessions:       sessionsResp.Sessions,
-		Tamper:         tamperResp.Events,
 		UpdatedAt:      time.Now(),
 	}
 
@@ -219,44 +192,6 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 	}
 
 	return snap, nil
-}
-
-// ExportCSV saves a CSV export directly into the user's Downloads folder (or home folder).
-func (c *Client) ExportCSV(kind string, days int) (string, error) {
-	if kind == "" {
-		kind = "activity"
-	}
-	if days <= 0 {
-		days = 7
-	}
-	resp, err := c.doGet(fmt.Sprintf("/api/v1/export?format=csv&kind=%s&days=%d", url.QueryEscape(kind), days))
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("export failed (HTTP %d)", resp.StatusCode)
-	}
-
-	outDir := filepath.Join(os.Getenv("USERPROFILE"), "Downloads")
-	if fi, err := os.Stat(outDir); err != nil || !fi.IsDir() {
-		outDir = os.Getenv("USERPROFILE")
-		if outDir == "" {
-			outDir = "."
-		}
-	}
-	fname := fmt.Sprintf("screenlog-%s-%s.csv", kind, time.Now().Format("20060102-150405"))
-	fullPath := filepath.Join(outDir, fname)
-
-	f, err := os.Create(fullPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		return "", err
-	}
-	return fullPath, nil
 }
 
 func FormatDuration(sec int64) string {
@@ -270,7 +205,7 @@ func FormatDuration(sec int64) string {
 		return fmt.Sprintf("%dh %02dm", h, m)
 	}
 	if m > 0 {
-		return fmt.Sprintf("%dm %02ds", m, s)
+		return fmt.Sprintf("%dm %ds", m, s)
 	}
 	return fmt.Sprintf("%ds", s)
 }

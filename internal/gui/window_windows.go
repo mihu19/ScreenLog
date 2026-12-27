@@ -4,7 +4,6 @@ package gui
 
 import (
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -281,7 +280,6 @@ var navEntries = []navEntry{
 	{id: "domains", label: "Web Domains"},
 	{id: "browser", label: "Browser History"},
 	{id: "sessions", label: "Sessions"},
-	{id: "audit", label: "Audit Log"},
 }
 
 type colSpec struct {
@@ -307,13 +305,12 @@ type explorerWindow struct {
 	curArrow uintptr
 	curHand  uintptr
 
-	mu           sync.Mutex
-	activeNav    string
-	rangeDays    int
-	searchText   string
-	snap         *ExplorerSnapshot
-	statusNotice string
-	itemCount    int
+	mu         sync.Mutex
+	activeNav  string
+	rangeDays  int
+	searchText string
+	snap       *ExplorerSnapshot
+	itemCount  int
 
 	currentColCount int
 	renderedNav     string
@@ -598,45 +595,15 @@ func (a *explorerWindow) refreshAsync() {
 	}()
 }
 
-func (a *explorerWindow) exportCurrentViewAsync() {
-	a.mu.Lock()
-	nav := a.activeNav
-	days := a.rangeDays
-	a.statusNotice = "Exporting CSV..."
-	a.mu.Unlock()
-	a.postRefresh()
-
-	kind := "activity"
-	switch nav {
-	case "browser", "domains":
-		kind = "browser"
-	case "audit":
-		kind = "tamper"
-	}
-
-	go func() {
-		path, err := a.client.ExportCSV(kind, days)
-		a.mu.Lock()
-		if err != nil {
-			a.statusNotice = "Export failed: " + err.Error()
-		} else {
-			a.statusNotice = "Saved to Downloads: " + filepath.Base(path)
-		}
-		a.mu.Unlock()
-		a.postRefresh()
-	}()
-}
-
 func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 	switch nav {
 	case "overview":
 		return []colSpec{
-			{title: "Date (UTC)", width: a.s(110)},
-			{title: "Active Time", width: a.s(110), right: true},
-			{title: "Idle Time", width: a.s(100), right: true},
-			{title: "Top Application", width: a.s(220)},
-			{title: "Browser Tabs", width: a.s(100), right: true},
-			{title: "Audit Alerts", width: a.s(100), right: true},
+			{title: "Date (UTC)", width: a.s(120)},
+			{title: "Active Time", width: a.s(120), right: true},
+			{title: "Idle Time", width: a.s(110), right: true},
+			{title: "Top Application", width: a.s(260)},
+			{title: "Browser Tabs", width: a.s(110), right: true},
 		}
 	case "apps":
 		return []colSpec{
@@ -667,13 +634,6 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 			{title: "Process", width: a.s(150)},
 			{title: "Window / Tab Title", width: a.s(270)},
 			{title: "Domain", width: a.s(150)},
-		}
-	case "audit":
-		return []colSpec{
-			{title: "Time (UTC)", width: a.s(145)},
-			{title: "Severity", width: a.s(85)},
-			{title: "Event", width: a.s(190)},
-			{title: "Details", width: a.s(390)},
 		}
 	}
 	return nil
@@ -782,12 +742,14 @@ func (a *explorerWindow) populateListView() {
 				FormatDuration(d.IdleSeconds),
 				topApp,
 				strconv.FormatInt(d.BrowserEvents, 10),
-				strconv.FormatInt(d.TamperEventCnt, 10),
 			})
 			row++
 		}
 	case "apps":
 		for _, item := range snap.Apps {
+			if strings.EqualFold(item.ProcessName, "screenlog-gui.exe") {
+				continue
+			}
 			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle) {
 				continue
 			}
@@ -832,6 +794,9 @@ func (a *explorerWindow) populateListView() {
 		}
 	case "sessions":
 		for _, sess := range snap.Sessions {
+			if strings.EqualFold(sess.ProcessName, "screenlog-gui.exe") {
+				continue
+			}
 			if !matchesSearch(q, sess.ProcessName, sess.WindowTitle, sess.Domain) {
 				continue
 			}
@@ -845,19 +810,6 @@ func (a *explorerWindow) populateListView() {
 				procName,
 				sess.WindowTitle,
 				sess.Domain,
-			})
-			row++
-		}
-	case "audit":
-		for _, ev := range snap.Tamper {
-			if !matchesSearch(q, ev.Severity, ev.EventType, ev.Details) {
-				continue
-			}
-			a.addListRow(row, []string{
-				ev.Timestamp,
-				strings.ToUpper(ev.Severity),
-				ev.EventType,
-				ev.Details,
 			})
 			row++
 		}
@@ -875,7 +827,6 @@ func (a *explorerWindow) handleClick(id string) {
 		a.mu.Lock()
 		changed := a.activeNav != target
 		a.activeNav = target
-		a.statusNotice = ""
 		a.mu.Unlock()
 		if changed {
 			a.layoutChildren()
@@ -883,9 +834,6 @@ func (a *explorerWindow) handleClick(id string) {
 			procInvalidateRect.Call(a.hwnd, 0, 0)
 		}
 	case id == "cmd:refresh":
-		a.mu.Lock()
-		a.statusNotice = ""
-		a.mu.Unlock()
 		a.refreshAsync()
 	case id == "cmd:days1":
 		a.setRangeDays(1)
@@ -893,8 +841,6 @@ func (a *explorerWindow) handleClick(id string) {
 		a.setRangeDays(7)
 	case id == "cmd:days30":
 		a.setRangeDays(30)
-	case id == "cmd:export":
-		a.exportCurrentViewAsync()
 	}
 }
 
@@ -905,7 +851,6 @@ func (a *explorerWindow) setRangeDays(d int) {
 		return
 	}
 	a.rangeDays = d
-	a.statusNotice = ""
 	a.mu.Unlock()
 	procInvalidateRect.Call(a.hwnd, 0, 0)
 	a.refreshAsync()
@@ -1130,7 +1075,6 @@ func (a *explorerWindow) paint() {
 	nav := a.activeNav
 	days := a.rangeDays
 	snap := a.snap
-	notice := a.statusNotice
 	count := a.itemCount
 	a.mu.Unlock()
 
@@ -1154,28 +1098,24 @@ func (a *explorerWindow) paint() {
 
 	bx = a.drawToolbarBtn(memDC, "cmd:days1", "Today", bx, by, a.s(58), bh, days == 1)
 	bx = a.drawToolbarBtn(memDC, "cmd:days7", "7 Days", bx, by, a.s(62), bh, days == 7)
-	bx = a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
+	a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
 
-	a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
-	bx += a.s(10)
-	a.drawToolbarBtn(memDC, "cmd:export", "Export CSV", bx, by, a.s(86), bh, false)
-
-	// Right-side live daemon status pill
-	pillText := "Daemon Offline"
+	// Right-side live status pill
+	pillText := "Offline"
 	pillFg := colRed
 	pillBg := colRedBg
 	if snap != nil && snap.Online {
 		if snap.Paused {
-			pillText = "Tracking Paused"
+			pillText = "Paused"
 			pillFg = colAmber
 			pillBg = colAmberBg
 		} else {
-			pillText = "Tracking Active"
+			pillText = "Active"
 			pillFg = colGreen
 			pillBg = colGreenBg
 		}
 	}
-	pillW := a.s(118)
+	pillW := a.s(72)
 	pillRc := winRect{w - pillW - a.s(12), a.s(9), w - a.s(12), cmdH - a.s(9)}
 	a.drawBorderBox(memDC, pillRc, a.s(10), pillBg, pillBg)
 	a.drawText(memDC, pillText, pillRc, a.fontSmall, pillFg, dtCenter|dtVCenter|dtSingleLine)
@@ -1226,24 +1166,6 @@ func (a *explorerWindow) paint() {
 		}
 		a.drawText(memDC, entry.label, winRect{itemRc.Left + a.s(32), itemRc.Top, itemRc.Right - a.s(8), itemRc.Bottom}, f, colText, dtLeft|dtVCenter|dtSingleLine)
 		ny += rowH + a.s(2)
-	}
-
-	// Bottom storage info in Navigation Pane
-	infoTop := bodyBot - a.s(62)
-	if infoTop > ny+a.s(16) {
-		a.drawLine(memDC, a.s(12), infoTop, navW-a.s(12), infoTop, colBorder)
-		modeLbl := "Local Storage"
-		dbLbl := "30-day rolling log"
-		if snap != nil && snap.Online {
-			if snap.ServiceMode {
-				modeLbl = "Hardened Service"
-			} else {
-				modeLbl = "Portable Mode"
-			}
-			dbLbl = fmt.Sprintf("DB %s  (%d sessions)", FormatBytes(snap.DBSizeBytes), snap.SessionCount)
-		}
-		a.drawText(memDC, modeLbl, winRect{a.s(14), infoTop + a.s(8), navW - a.s(10), infoTop + a.s(26)}, a.fontUIBold, colText, dtLeft|dtSingleLine|dtEndEllipsis)
-		a.drawText(memDC, dbLbl, winRect{a.s(14), infoTop + a.s(26), navW - a.s(10), infoTop + a.s(44)}, a.fontSmall, colMuted, dtLeft|dtSingleLine|dtEndEllipsis)
 	}
 
 	// 4. OVERVIEW SUMMARY STRIP (above ListView when Overview is selected)
@@ -1302,12 +1224,10 @@ func (a *explorerWindow) paint() {
 	if count == 1 {
 		leftStat = "1 item"
 	}
-	if notice != "" {
-		leftStat += "   |   " + notice
-	} else if snap != nil && snap.Online {
+	if snap != nil && snap.Online {
 		leftStat += fmt.Sprintf("   |   Active: %s   |   Idle: %s", FormatDuration(snap.ActiveSeconds), FormatDuration(snap.IdleSeconds))
 	} else {
-		leftStat += "   |   Daemon offline"
+		leftStat += "   |   Offline"
 	}
 	a.drawText(memDC, leftStat, winRect{a.s(12), bodyBot, w - a.s(190), h}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
