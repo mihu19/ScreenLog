@@ -396,6 +396,11 @@ func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fr
 	}()
 
 	exe, _ := os.Executable()
+	if exe != "" {
+		// Write non-sensitive read-only agent.json alongside timetracker.exe so non-elevated
+		// desktop session agents (launched by SCM or Task Scheduler) can connect cleanly.
+		_ = config.WriteAgentConfig(filepath.Dir(exe), cfg)
+	}
 	go startShortcutGuard(ctx, cfgMgr, store, exe, asService)
 
 	if asService {
@@ -442,19 +447,51 @@ func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fr
 func cmdAgent(args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "Data directory")
+	bindFlag := fs.String("bind", "", "Loopback daemon address")
+	secretFlag := fs.String("secret", "", "Internal IPC secret")
+	pollFlag := fs.Int("poll-ms", 0, "Polling interval in milliseconds")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	cfgMgr, err := config.Load(*dataDir)
-	if err != nil {
-		return err
+	// Ensure only one session agent runs per interactive desktop session.
+	releaseMutex, ok := platform.AcquireSingleInstanceMutex(`Local\ScreenLogSessionAgent`)
+	if !ok {
+		return nil
 	}
-	cfg := cfgMgr.Get()
+	if releaseMutex != nil {
+		defer releaseMutex()
+	}
+
+	var agentCfg config.AgentConfig
+	if *secretFlag != "" {
+		agentCfg = config.AgentConfig{
+			BindAddr:       *bindFlag,
+			InternalSecret: *secretFlag,
+			PollIntervalMs: *pollFlag,
+		}
+	} else {
+		exeDir := ""
+		if exe, err := os.Executable(); err == nil {
+			exeDir = filepath.Dir(exe)
+		}
+		var err error
+		agentCfg, err = config.LoadAgentConfig(exeDir, *dataDir)
+		if err != nil {
+			return err
+		}
+	}
+	if agentCfg.BindAddr == "" {
+		agentCfg.BindAddr = config.DefaultBindAddr
+	}
+	if agentCfg.PollIntervalMs < 500 {
+		agentCfg.PollIntervalMs = config.DefaultPollIntervalMs
+	}
+
 	_ = platform.HardenCurrentProcessDACL()
 
-	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
-	monitor := platform.NewActivityMonitor(time.Duration(cfg.PollIntervalMs) * time.Millisecond)
+	client := ipc.NewClient(agentCfg.BindAddr, agentCfg.InternalSecret)
+	monitor := platform.NewActivityMonitor(time.Duration(agentCfg.PollIntervalMs) * time.Millisecond)
 	uia := platform.NewBrowserTabExtractor()
 	defer uia.Close()
 
@@ -469,8 +506,7 @@ func cmdAgent(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				c := cfgMgr.Get()
-				if watchdog.HasValidShutdownAuth(c.DataDir, c.InternalSecret) {
+				if client.IsStopping() || watchdog.HasValidShutdownAuth(*dataDir, agentCfg.InternalSecret) {
 					cancel()
 					return
 				}

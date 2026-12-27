@@ -223,6 +223,7 @@ func SupervisePeerServiceAndAgent(ctx context.Context, cfgMgr *config.Manager, s
 
 	var lastAgentPID int
 	var lastSpawnAttempt time.Time
+	var lastErrLogged time.Time
 
 	for {
 		select {
@@ -248,7 +249,12 @@ func SupervisePeerServiceAndAgent(ctx context.Context, cfgMgr *config.Manager, s
 			if !agentAlive && !hbRecent && time.Since(lastSpawnAttempt) >= 3*time.Second {
 				lastSpawnAttempt = time.Now()
 				wasRunning := lastAgentPID > 0
-				cmdLine := fmt.Sprintf(`"%s" agent --data-dir "%s"`, exePath, cfg.DataDir)
+				pollMs := cfg.PollIntervalMs
+				if pollMs < 500 {
+					pollMs = config.DefaultPollIntervalMs
+				}
+				cmdLine := fmt.Sprintf(`"%s" agent --bind "%s" --poll-ms %d --secret "%s"`,
+					exePath, cfg.BindAddr, pollMs, cfg.InternalSecret)
 				pid, err := platform.LaunchInActiveUserSession(exePath, cmdLine)
 				if err == nil && pid > 0 {
 					if wasRunning {
@@ -256,6 +262,10 @@ func SupervisePeerServiceAndAgent(ctx context.Context, cfgMgr *config.Manager, s
 							fmt.Sprintf("Interactive session tracker agent (pid=%d) exited unexpectedly; respawned pid=%d", lastAgentPID, pid))
 					}
 					lastAgentPID = pid
+				} else if err != nil && time.Since(lastErrLogged) >= time.Minute {
+					lastErrLogged = time.Now()
+					_ = store.LogTamperEvent("AGENT_LAUNCH_RETRY", "warning",
+						fmt.Sprintf("Interactive session agent launch pending: %v", err))
 				}
 			}
 		}

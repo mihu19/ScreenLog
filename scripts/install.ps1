@@ -156,6 +156,7 @@ $Trigger = New-ScheduledTaskTrigger -AtLogOn
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
 Register-ScheduledTask -TaskName "TimeTrackerSessionAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+Start-ScheduledTask -TaskName "TimeTrackerSessionAgent" -ErrorAction SilentlyContinue
 
 Write-Host "`nHardened installation complete! No browser extensions needed." -ForegroundColor Green
 Write-Host "  Desktop App: $ShortcutPath (locked & self-healing; opens directly with no password)"
