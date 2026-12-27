@@ -272,11 +272,29 @@ func parseTimeRange(r *http.Request, defaultDays int) (time.Time, time.Time, int
 }
 
 func (s *Server) handleDailyReport(w http.ResponseWriter, r *http.Request) {
+	fromStr := strings.TrimSpace(r.URL.Query().Get("from"))
+	toStr := strings.TrimSpace(r.URL.Query().Get("to"))
 	_, _, days := parseTimeRange(r, 30)
+	if fromStr != "" || toStr != "" {
+		days = 30
+	}
 	data, err := s.store.GetDailySummaries(days)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if fromStr != "" || toStr != "" {
+		filtered := make([]storage.DailySummary, 0, len(data))
+		for _, d := range data {
+			if fromStr != "" && d.Date < fromStr {
+				continue
+			}
+			if toStr != "" && d.Date > toStr {
+				continue
+			}
+			filtered = append(filtered, d)
+		}
+		data = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"days": data})
 }

@@ -136,9 +136,14 @@ type ExplorerSnapshot struct {
 	UpdatedAt      time.Time
 }
 
-func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
+func (c *Client) FetchAll(days int, selectedDate string, search string) (*ExplorerSnapshot, error) {
 	if days <= 0 {
 		days = 7
+	}
+	rangeQ := fmt.Sprintf("days=%d", days)
+	if strings.TrimSpace(selectedDate) != "" {
+		d := url.QueryEscape(strings.TrimSpace(selectedDate))
+		rangeQ = fmt.Sprintf("from=%s&to=%s", d, d)
 	}
 	var statusResp struct {
 		Engine struct {
@@ -161,22 +166,22 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 	var dailyResp struct {
 		Days []DailyItem `json:"days"`
 	}
-	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/daily?days=%d", days), &dailyResp)
+	_ = c.getJSON("/api/v1/reports/daily?"+rangeQ, &dailyResp)
 
 	var appsResp struct {
 		Apps []AppItem `json:"apps"`
 	}
-	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/apps?days=%d", days), &appsResp)
+	_ = c.getJSON("/api/v1/reports/apps?"+rangeQ, &appsResp)
 
 	var domainsResp struct {
 		Domains []DomainItem `json:"domains"`
 	}
-	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/domains?days=%d", days), &domainsResp)
+	_ = c.getJSON("/api/v1/reports/domains?"+rangeQ, &domainsResp)
 
 	var browserResp struct {
 		Events []BrowserItem `json:"events"`
 	}
-	browserQ := fmt.Sprintf("/api/v1/reports/browser?days=%d&limit=300", days)
+	browserQ := "/api/v1/reports/browser?" + rangeQ + "&limit=300"
 	if strings.TrimSpace(search) != "" {
 		browserQ += "&search=" + url.QueryEscape(strings.TrimSpace(search))
 	}
@@ -185,7 +190,7 @@ func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
 	var sessionsResp struct {
 		Sessions []SessionItem `json:"sessions"`
 	}
-	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/sessions?days=%d&limit=300", days), &sessionsResp)
+	_ = c.getJSON("/api/v1/reports/sessions?"+rangeQ+"&limit=300", &sessionsResp)
 
 	snap := &ExplorerSnapshot{
 		Online:         true,
