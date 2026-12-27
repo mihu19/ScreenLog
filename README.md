@@ -1,4 +1,4 @@
-# ScreenLog — Standalone Tamper-Resistant Activity & Browser Tracker
+# ScreenLog - Standalone Tamper-Resistant Activity & Browser Tracker
 
 A 100% local, offline-first, standalone Windows application compiled to a **single native Go binary** (`timetracker.exe`, `CGO_ENABLED=0`, zero external runtimes, **zero browser extensions**) that silently tracks active windows, idle time, and browser tab URLs/titles with a rolling 30-day SQLite retention policy and Master Password protection.
 
