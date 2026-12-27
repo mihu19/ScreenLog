@@ -106,6 +106,12 @@ Write-Host "[1/6] Copying ScreenLog binaries to $InstallDir..." -ForegroundColor
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
+# Ensure parent ACLs and child inheritance are healthy before copying (recovers any broken ACLs from prior failed installs).
+& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" 2>$null | Out-Null
+& icacls "$InstallDir\*" /reset /T 2>$null | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" 2>$null | Out-Null
+& icacls "$DataDir\*" /reset /T 2>$null | Out-Null
+
 Copy-Item -Force $SourceExe (Join-Path $InstallDir "timetracker.exe")
 if (Test-Path $SourceGuiExe) {
     Copy-Item -Force $SourceGuiExe (Join-Path $InstallDir "screenlog-gui.exe")
@@ -125,8 +131,10 @@ if (-not (Test-Path (Join-Path $DataDir "config.json"))) {
 }
 
 Write-Host "[3/6] Locking NTFS ACLs to prevent standard-user tampering..." -ForegroundColor Cyan
-& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" /T | Out-Null
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T | Out-Null
+& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
+& icacls "$InstallDir\*" /reset /T 2>$null | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+& icacls "$DataDir\*" /reset /T 2>$null | Out-Null
 
 Write-Host "[4/6] Pinning protected ScreenLog shortcut to Public Desktop..." -ForegroundColor Cyan
 $PublicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
