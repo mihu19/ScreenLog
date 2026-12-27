@@ -326,14 +326,16 @@ type explorerWindow struct {
 	curArrow uintptr
 	curHand  uintptr
 
-	mu          sync.Mutex
-	activeNav   string
-	rangeDays   int
-	appSortBy   string // "time", "date", "name", "sessions"
-	appSortDesc bool
-	searchText  string
-	snap        *ExplorerSnapshot
-	itemCount   int
+	mu           sync.Mutex
+	activeNav    string
+	rangeDays    int
+	selectedDate string // "" for rolling range, or "YYYY-MM-DD" (UTC+2) for a specific day
+	appSortBy    string // "time", "date", "name", "sessions"
+	appSortDesc  bool
+	searchText   string
+	snap         *ExplorerSnapshot
+	itemCount    int
+	calBtnRect   winRect
 
 	currentColCount int
 	renderedNav     string
@@ -521,6 +523,9 @@ func (a *explorerWindow) initControls(hInst uintptr) {
 }
 
 func (a *explorerWindow) cleanup() {
+	if activeCal != nil && activeCal.hwnd != 0 {
+		procDestroyWindow.Call(activeCal.hwnd)
+	}
 	procKillTimer.Call(a.hwnd, timerIDAutoRefresh)
 	procKillTimer.Call(a.hwnd, timerIDSearch)
 	for _, obj := range []uintptr{
@@ -604,11 +609,12 @@ func (a *explorerWindow) postRefresh() {
 func (a *explorerWindow) refreshAsync() {
 	a.mu.Lock()
 	days := a.rangeDays
+	selDate := a.selectedDate
 	search := a.searchText
 	a.mu.Unlock()
 
 	go func() {
-		snap, err := a.client.FetchAll(days, search)
+		snap, err := a.client.FetchAll(days, selDate, search)
 		a.mu.Lock()
 		if err != nil {
 			a.snap = &ExplorerSnapshot{Online: false}
@@ -909,11 +915,29 @@ func (a *explorerWindow) handleClick(id string) {
 		a.setRangeDays(7)
 	case id == "cmd:days30":
 		a.setRangeDays(30)
-	case id == "cmd:sort_time":
-		a.setAppSort("time")
-	case id == "cmd:sort_date":
-		a.setAppSort("date")
+	case id == "cmd:calendar":
+		a.toggleCalendarPopup(a.calBtnRect)
 	}
+}
+
+func (a *explorerWindow) setSelectedDate(dateStr string) {
+	a.mu.Lock()
+	a.selectedDate = dateStr
+	a.mu.Unlock()
+	procInvalidateRect.Call(a.hwnd, 0, 0)
+	a.refreshAsync()
+}
+
+func (a *explorerWindow) clearSelectedDate() {
+	a.mu.Lock()
+	if a.selectedDate == "" {
+		a.mu.Unlock()
+		return
+	}
+	a.selectedDate = ""
+	a.mu.Unlock()
+	procInvalidateRect.Call(a.hwnd, 0, 0)
+	a.refreshAsync()
 }
 
 func (a *explorerWindow) setAppSort(col string) {
@@ -932,11 +956,12 @@ func (a *explorerWindow) setAppSort(col string) {
 
 func (a *explorerWindow) setRangeDays(d int) {
 	a.mu.Lock()
-	if a.rangeDays == d {
+	if a.rangeDays == d && a.selectedDate == "" {
 		a.mu.Unlock()
 		return
 	}
 	a.rangeDays = d
+	a.selectedDate = ""
 	a.mu.Unlock()
 	procInvalidateRect.Call(a.hwnd, 0, 0)
 	a.refreshAsync()
@@ -1184,6 +1209,7 @@ func (a *explorerWindow) paint() {
 	a.mu.Lock()
 	nav := a.activeNav
 	days := a.rangeDays
+	selDate := a.selectedDate
 	snap := a.snap
 	count := a.itemCount
 	a.mu.Unlock()
@@ -1206,38 +1232,21 @@ func (a *explorerWindow) paint() {
 	a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
 	bx += a.s(10)
 
-	bx = a.drawToolbarBtn(memDC, "cmd:days1", "Today", bx, by, a.s(58), bh, days == 1)
-	bx = a.drawToolbarBtn(memDC, "cmd:days7", "7 Days", bx, by, a.s(62), bh, days == 7)
-	bx = a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
+	bx = a.drawToolbarBtn(memDC, "cmd:days1", "Today", bx, by, a.s(58), bh, selDate == "" && days == 1)
+	bx = a.drawToolbarBtn(memDC, "cmd:days7", "7 Days", bx, by, a.s(62), bh, selDate == "" && days == 7)
+	bx = a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, selDate == "" && days == 30)
 
-	if nav == "apps" {
-		a.mu.Lock()
-		sortBy := a.appSortBy
-		sortDesc := a.appSortDesc
-		a.mu.Unlock()
+	a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
+	bx += a.s(10)
 
-		a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
-		bx += a.s(10)
-
-		timeLbl := "Sort: Time"
-		if sortBy == "time" {
-			if sortDesc {
-				timeLbl = "Sort: Time v"
-			} else {
-				timeLbl = "Sort: Time ^"
-			}
-		}
-		dateLbl := "Sort: Date"
-		if sortBy == "date" {
-			if sortDesc {
-				dateLbl = "Sort: Date v"
-			} else {
-				dateLbl = "Sort: Date ^"
-			}
-		}
-		bx = a.drawToolbarBtn(memDC, "cmd:sort_time", timeLbl, bx, by, a.s(92), bh, sortBy == "time")
-		a.drawToolbarBtn(memDC, "cmd:sort_date", dateLbl, bx, by, a.s(92), bh, sortBy == "date")
+	calLbl := "Pick Date"
+	calW := a.s(84)
+	if selDate != "" {
+		calLbl = selDate
+		calW = a.s(96)
 	}
+	a.calBtnRect = winRect{bx, by, bx + calW, by + bh}
+	a.drawToolbarBtn(memDC, "cmd:calendar", calLbl, bx, by, calW, bh, selDate != "")
 
 	// Right-side live status pill
 	pillText := "Offline"
@@ -1270,6 +1279,9 @@ func (a *explorerWindow) paint() {
 	a.drawFolderIcon(memDC, addrRc.Left+a.s(8), addrRc.Top+a.s(6))
 
 	crumb := fmt.Sprintf("ScreenLog   >   %s", a.activeNavLabel(nav))
+	if selDate != "" {
+		crumb = fmt.Sprintf("ScreenLog   >   %s   (%s)", a.activeNavLabel(nav), selDate)
+	}
 	a.drawText(memDC, crumb, winRect{addrRc.Left + a.s(30), addrRc.Top, addrRc.Right - a.s(8), addrRc.Bottom}, a.fontUI, colText, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
 	searchRc := winRect{w - searchW - a.s(12), addrTop + a.s(5), w - a.s(12), addrTop + addrH - a.s(5)}
