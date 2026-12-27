@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"timetracker/internal/auth"
@@ -26,6 +27,7 @@ type Server struct {
 	engine     *tracker.Engine
 	limiter    *auth.RateLimiter
 	onStop     func()
+	stopping   atomic.Bool
 	httpServer *http.Server
 }
 
@@ -66,6 +68,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
+		s.stopping.Store(true)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = s.httpServer.Shutdown(shutCtx)
@@ -81,7 +84,11 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Health probe (no sensitive data).
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "time": storage.FormatTime(time.Now())})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"stopping": s.stopping.Load(),
+			"time":     storage.FormatTime(time.Now()),
+		})
 	})
 
 	// Interactive user-session agent endpoints (protected by internal secret).
@@ -400,6 +407,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.verifyBodyPassword(w, r); !ok {
 		return
 	}
+	s.stopping.Store(true)
 	cfg := s.cfgMgr.Get()
 	_ = watchdog.WriteShutdownAuth(cfg.DataDir, cfg.InternalSecret, "authorized_stop")
 	_ = s.store.LogTamperEvent("SERVICE_STOP_AUTHORIZED", "info", "Authorized shutdown initiated with master password")

@@ -36,6 +36,22 @@ func (c *Client) Healthy() bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// IsStopping returns true when the local daemon has signaled an authorized shutdown.
+func (c *Client) IsStopping() bool {
+	resp, err := c.httpClient.Get(c.baseURL + "/api/v1/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Stopping bool `json:"stopping"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false
+	}
+	return body.Stopping
+}
+
 func (c *Client) SendAgentSnapshot(snap tracker.AgentSnapshot) error {
 	return c.postJSON("/api/v1/agent/snapshot", snap, map[string]string{
 		"X-TT-Internal-Secret": c.internalSecret,
