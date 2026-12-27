@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        shell: pwsh
+        run: go test ./...
+
+      - name: Build portable bundle
+        shell: pwsh
+        run: .\scripts\build.ps1 -OutDir "dist\ScreenLog-Portable"
+
+      - name: Package release archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path "release" -Force | Out-Null
+
+          Compress-Archive -Path "dist\ScreenLog-Portable\*" -DestinationPath "release\ScreenLog-Portable.zip" -Force
+          Copy-Item "dist\ScreenLog-Portable\timetracker.exe" "release\timetracker.exe"
+
+          $files = @("ScreenLog-Portable.zip", "timetracker.exe")
+          $lines = foreach ($f in $files) {
+              $hash = (Get-FileHash -Path (Join-Path "release" $f) -Algorithm SHA256).Hash.ToLower()
+              "$hash  $f"
+          }
+          [System.IO.File]::WriteAllLines((Resolve-Path "release").Path + "\checksums.txt", $lines)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: ScreenLog ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release/ScreenLog-Portable.zip
+            release/timetracker.exe
+            release/checksums.txt
