@@ -42,8 +42,9 @@ jobs:
 
           Compress-Archive -Path "dist\ScreenLog-Portable\*" -DestinationPath "release\ScreenLog-Portable.zip" -Force
           Copy-Item "dist\ScreenLog-Portable\timetracker.exe" "release\timetracker.exe"
+          Copy-Item "dist\ScreenLog-Portable\screenlog-gui.exe" "release\screenlog-gui.exe"
 
-          $files = @("ScreenLog-Portable.zip", "timetracker.exe")
+          $files = @("ScreenLog-Portable.zip", "timetracker.exe", "screenlog-gui.exe")
           $lines = foreach ($f in $files) {
               $hash = (Get-FileHash -Path (Join-Path "release" $f) -Algorithm SHA256).Hash.ToLower()
               "$hash  $f"
@@ -59,4 +60,5 @@ jobs:
           files: |
             release/ScreenLog-Portable.zip
             release/timetracker.exe
+            release/screenlog-gui.exe
             release/checksums.txt

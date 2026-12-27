@@ -79,13 +79,19 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 | **Data & DB Location** | `C:\ProgramData\TimeTracker` | `<InstallFolder>\data` |
 | **Auto-Start** | `LocalSystem` Windows Services (`Automatic`) + logon task | Current-user Registry `Run` key |
 | **Tamper Resistance** | Locked NTFS ACLs, locked service DACLs, paired self-healing services | Hardened process DACLs + paired watchdog auto-respawn |
+| **Desktop Shortcut** | Pinned to Public Desktop (`ScreenLog.lnk`), Deny-Delete ACL + 5s auto-restore | Pinned to User Desktop (`ScreenLog.lnk`), Deny-Delete ACL + 5s auto-restore |
 | **Uninstall Protection** | Master Password + Admin required | Master Password required |
 
 ---
 
-## 3. Using the Dashboard, CLI, and Uninstaller
+## 3. Using the Local Minimal GUI, Web Dashboard, CLI, and Uninstaller
 
-### Web Dashboard
+### Local Minimal Desktop GUI (`ScreenLog` Desktop Shortcut)
+Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the native minimal dark-mode GUI (`screenlog-gui.exe`, zero console window, `< 6 MB` RAM):
+- **Protected & Unremovable:** Hardened with `ReadOnly` + NTFS Deny-Delete ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`). If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
+- **Minimal Interface:** Unlock with your Master Password to view 24h Active/Idle totals, live foreground activity, top apps, top websites, pause/resume controls, and a one-click **Web UI** button to open the full browser dashboard.
+
+### Full Web Dashboard
 Open your browser and visit:
 ```text
 http://127.0.0.1:47821
@@ -173,10 +179,13 @@ git push origin v1.0.1
 ```text
 ScreenLog/
 ├── .github/workflows/release.yml      # Automated Windows binary & GitHub Release workflow
-├── cmd/timetracker/main.go            # Single unified portable CLI, daemon, agent, watchdog, SCM service
+├── cmd/
+│   ├── timetracker/main.go            # Single unified portable CLI, daemon, agent, watchdog, SCM service
+│   └── screenlog-gui/main.go          # Minimal native Windows GUI binary (-H=windowsgui)
 ├── internal/
 │   ├── auth/password.go               # Argon2id PHC hashing, constant-time verify, rate limiter, HMAC shutdown tokens
 │   ├── config/config.go               # Atomic config.json & portable/ProgramData path resolution
+│   ├── gui/                           # Minimal dark-mode native Win32 GUI & loopback API client
 │   ├── storage/
 │   │   ├── schema.sql                 # SQLite CREATE TABLE & 30-day query indexes
 │   │   └── sqlite.go                  # WAL store, crash recovery, session consolidation, 30-day purge, CSV/JSON export
@@ -184,6 +193,7 @@ ScreenLog/
 │   │   ├── types.go                   # Cross-platform interfaces (ActivityMonitor, BrowserTabExtractor)
 │   │   ├── win_activity_windows.go    # Win32 SetWinEventHook, polling fallback, GetLastInputInfo, power/lid/lock events
 │   │   ├── win_uia_windows.go         # Pure-Go COM IUIAutomation native browser URL & title extractor
+│   │   ├── win_shortcut_windows.go    # Pure-Go COM Desktop shortcut creator, Deny-Delete ACL lock & self-healing
 │   │   ├── win_service_windows.go     # Windows SCM services, crash recovery, restricted service DACLs
 │   │   ├── win_proc_windows.go        # Session 0 -> user session launcher, NTFS ACL & process DACL hardening
 │   │   └── stub_other.go              # Non-Windows extension stub (macOS/Linux ready)
@@ -195,7 +205,7 @@ ScreenLog/
 │   └── web/static/index.html          # Zero-dependency offline password-protected web dashboard
 └── scripts/
     ├── web-install.ps1                # One-line GitHub Release remote installer (no clone/Go required)
-    ├── build.ps1                      # Builds static timetracker.exe & USB portable bundle
-    ├── install.ps1                    # Hardened Windows Service + NTFS ACL installer (or -PortableUserMode)
-    └── uninstall.ps1                  # Master-password-gated uninstaller
+    ├── build.ps1                      # Builds static timetracker.exe, screenlog-gui.exe & USB portable bundle
+    ├── install.ps1                    # Hardened Windows Service + NTFS ACL + protected Desktop shortcut installer
+    └── uninstall.ps1                  # Master-password-gated uninstaller (unlocks & removes Desktop shortcut)
 ```
