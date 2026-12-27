@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"strconv"
@@ -17,16 +16,14 @@ import (
 	"timetracker/internal/storage"
 	"timetracker/internal/tracker"
 	"timetracker/internal/watchdog"
-	"timetracker/internal/web"
 )
 
-const sessionCookieName = "tt_session"
+const LocalGUIHeader = "X-ScreenLog-GUI"
 
 type Server struct {
 	cfgMgr     *config.Manager
 	store      *storage.Store
 	engine     *tracker.Engine
-	sessions   *auth.SessionStore
 	limiter    *auth.RateLimiter
 	onStop     func()
 	httpServer *http.Server
@@ -34,12 +31,11 @@ type Server struct {
 
 func NewServer(cfgMgr *config.Manager, store *storage.Store, engine *tracker.Engine, onStop func()) *Server {
 	s := &Server{
-		cfgMgr:   cfgMgr,
-		store:    store,
-		engine:   engine,
-		sessions: auth.NewSessionStore(30 * time.Minute),
-		limiter:  auth.NewRateLimiter(),
-		onStop:   onStop,
+		cfgMgr:  cfgMgr,
+		store:   store,
+		engine:  engine,
+		limiter: auth.NewRateLimiter(),
+		onStop:  onStop,
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -92,31 +88,29 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/agent/snapshot", s.handleAgentSnapshot)
 	mux.HandleFunc("POST /api/v1/agent/power", s.handleAgentPower)
 
-	// Dashboard authentication.
-	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
-	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	// Local-only native desktop GUI viewer endpoints (no password needed, loopback + X-ScreenLog-GUI header).
+	mux.HandleFunc("GET /api/v1/status", s.requireLocalGUI(s.handleStatus))
+	mux.HandleFunc("GET /api/v1/reports/daily", s.requireLocalGUI(s.handleDailyReport))
+	mux.HandleFunc("GET /api/v1/reports/apps", s.requireLocalGUI(s.handleAppsReport))
+	mux.HandleFunc("GET /api/v1/reports/domains", s.requireLocalGUI(s.handleDomainsReport))
+	mux.HandleFunc("GET /api/v1/reports/sessions", s.requireLocalGUI(s.handleSessionsReport))
+	mux.HandleFunc("GET /api/v1/reports/browser", s.requireLocalGUI(s.handleBrowserReport))
+	mux.HandleFunc("GET /api/v1/reports/tamper", s.requireLocalGUI(s.handleTamperReport))
+	mux.HandleFunc("GET /api/v1/export", s.requireLocalGUI(s.handleExport))
 
-	// Password-protected viewer, reports, export & control APIs.
-	mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
-	mux.HandleFunc("GET /api/v1/reports/daily", s.requireAuth(s.handleDailyReport))
-	mux.HandleFunc("GET /api/v1/reports/apps", s.requireAuth(s.handleAppsReport))
-	mux.HandleFunc("GET /api/v1/reports/domains", s.requireAuth(s.handleDomainsReport))
-	mux.HandleFunc("GET /api/v1/reports/sessions", s.requireAuth(s.handleSessionsReport))
-	mux.HandleFunc("GET /api/v1/reports/browser", s.requireAuth(s.handleBrowserReport))
-	mux.HandleFunc("GET /api/v1/reports/tamper", s.requireAuth(s.handleTamperReport))
-	mux.HandleFunc("GET /api/v1/export", s.requireAuth(s.handleExport))
+	// Master-password-protected tamper-resistant control endpoints.
+	mux.HandleFunc("POST /api/v1/control/pause", s.requireMasterAuth(s.handlePause))
+	mux.HandleFunc("POST /api/v1/control/resume", s.requireMasterAuth(s.handleResume))
+	mux.HandleFunc("POST /api/v1/control/stop", s.requireMasterAuth(s.handleStop))
+	mux.HandleFunc("POST /api/v1/control/purge", s.requireMasterAuth(s.handlePurge))
+	mux.HandleFunc("POST /api/v1/settings", s.requireMasterAuth(s.handleUpdateSettings))
 
-	mux.HandleFunc("POST /api/v1/control/pause", s.requireAuth(s.handlePause))
-	mux.HandleFunc("POST /api/v1/control/resume", s.requireAuth(s.handleResume))
-	mux.HandleFunc("POST /api/v1/control/stop", s.requireAuth(s.handleStop))
-	mux.HandleFunc("POST /api/v1/control/purge", s.requireAuth(s.handlePurge))
-	mux.HandleFunc("POST /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
-
-	staticFS, err := fs.Sub(web.StaticFS, "static")
-	if err == nil {
-		mux.Handle("/", http.FileServer(http.FS(staticFS)))
-	}
+	// No browser dashboard is served; direct browser visits receive 404.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("ScreenLog is a local desktop application. Open it from the Desktop shortcut.\n"))
+	})
 }
 
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -126,6 +120,42 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// requireLocalGUI allows read-only dashboard access from the local native GUI
+// (or local CLI) without a password, while blocking direct web browser navigation.
+func (s *Server) requireLocalGUI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "loopback access only"})
+			return
+		}
+		if r.Header.Get(LocalGUIHeader) == "1" {
+			next(w, r)
+			return
+		}
+		if pw := r.Header.Get("X-TT-Master-Password"); pw != "" {
+			ok, err := s.verifyMasterPassword(pw)
+			if err != nil {
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+				return
+			}
+			if ok {
+				next(w, r)
+				return
+			}
+		}
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local desktop GUI access only"})
+	}
 }
 
 func (s *Server) verifyMasterPassword(password string) (bool, error) {
@@ -139,17 +169,17 @@ func (s *Server) verifyMasterPassword(password string) (bool, error) {
 	}
 	if !ok {
 		s.limiter.RecordFailure()
-		_ = s.store.LogTamperEvent("AUTH_FAILURE", "warning", "Failed master password attempt on local dashboard/API")
+		_ = s.store.LogTamperEvent("AUTH_FAILURE", "warning", "Failed master password attempt on local control API")
 		return false, nil
 	}
 	s.limiter.RecordSuccess()
 	return true, nil
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(sessionCookieName); err == nil && s.sessions.Validate(c.Value) {
-			next(w, r)
+		if !isLoopbackRemote(r.RemoteAddr) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "loopback access only"})
 			return
 		}
 		if pw := r.Header.Get("X-TT-Master-Password"); pw != "" {
@@ -165,62 +195,6 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "master password authentication required"})
 	}
-}
-
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return
-	}
-	ok, err := s.verifyMasterPassword(body.Password)
-	if err != nil {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
-		return
-	}
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "incorrect master password"})
-		return
-	}
-	tok, err := s.sessions.Create()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create session"})
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   1800,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
-}
-
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		s.sessions.Revoke(c.Value)
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   -1,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
-}
-
-func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookieName); err == nil && s.sessions.Validate(c.Value) {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }
 
 func (s *Server) handleAgentSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -375,12 +349,12 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 
 	if format == "json" {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="timetracker-%s-%s.json"`, kind, stamp))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="screenlog-%s-%s.json"`, kind, stamp))
 		_ = s.store.ExportJSON(w, kind, from, to)
 		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="timetracker-%s-%s.csv"`, kind, stamp))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="screenlog-%s-%s.csv"`, kind, stamp))
 	_ = s.store.ExportCSV(w, kind, from, to)
 }
 
@@ -475,7 +449,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, changedPW := body["new_password"]; changedPW {
-		s.sessions.RevokeAll()
 		_ = s.store.LogTamperEvent("PASSWORD_CHANGED", "info", "Master password rotated via authenticated settings update")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"updated": true})

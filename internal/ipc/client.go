@@ -59,7 +59,10 @@ func (c *Client) GetStatus(masterPassword string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-TT-Master-Password", masterPassword)
+	req.Header.Set(LocalGUIHeader, "1")
+	if masterPassword != "" {
+		req.Header.Set("X-TT-Master-Password", masterPassword)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
