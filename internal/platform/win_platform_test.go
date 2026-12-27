@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWindowsMonitorAndUIAInit(t *testing.T) {
@@ -66,18 +68,32 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 		t.Fatalf("expected restored=false when shortcut already exists")
 	}
 
-	// Verify no explicit DENY ACE is present (DENY ACEs break Windows ShellExecute on .lnk files).
+	// Verify ReadOnly attribute is set and ACL uses allow-only (RX) with no DENY ACE
+	// (explicit DENY ACEs break Windows ShellExecute on .lnk files).
+	if p, err := windows.UTF16PtrFromString(lnk); err == nil {
+		attrs, err := windows.GetFileAttributes(p)
+		if err != nil || (attrs&windows.FILE_ATTRIBUTE_READONLY) == 0 {
+			t.Fatalf("expected FILE_ATTRIBUTE_READONLY to be set on shortcut (attrs=0x%x, err=%v)", attrs, err)
+		}
+	}
 	out, err := exec.Command("icacls", lnk).CombinedOutput()
 	if err != nil {
 		t.Fatalf("icacls query failed: %v", err)
 	}
-	if strings.Contains(strings.ToUpper(string(out)), "(DENY)") {
+	aclOut := strings.ToUpper(string(out))
+	if strings.Contains(aclOut, "(DENY)") {
 		t.Fatalf("shortcut must not contain explicit DENY ACE (breaks ShellExecute): %s", string(out))
 	}
+	if !strings.Contains(aclOut, "(RX)") {
+		t.Fatalf("expected allow-only (RX) ACE on shortcut, got: %s", string(out))
+	}
 
-	// Direct removal should be blocked by ReadOnly + allow-only (RX) ACL.
-	if err := os.Remove(lnk); err == nil {
-		t.Fatalf("expected direct os.Remove on locked shortcut to fail, but it succeeded")
+	// Standard (non-elevated) users must be blocked from deleting the shortcut directly.
+	// Elevated runners (e.g., GitHub Actions Administrator) hold Administrators:(F) by design.
+	if !IsElevated() {
+		if err := os.Remove(lnk); err == nil {
+			t.Fatalf("expected direct os.Remove on locked shortcut to fail for non-admin user, but it succeeded")
+		}
 	}
 
 	// Authorized removal must unlock and delete cleanly.
