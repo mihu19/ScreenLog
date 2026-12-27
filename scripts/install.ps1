@@ -94,8 +94,7 @@ if ($PortableUserMode) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to start ScreenLog." }
 
     Write-Host "`nPortable installation complete!" -ForegroundColor Green
-    Write-Host "  Desktop GUI: $ShortcutPath (locked & self-healing)"
-    Write-Host "  Dashboard:   http://$BindAddr"
+    Write-Host "  Desktop App: $ShortcutPath (locked & self-healing; opens directly with no password)"
     exit 0
 }
 
@@ -151,7 +150,6 @@ $Principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limit
 Register-ScheduledTask -TaskName "TimeTrackerSessionAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 
 Write-Host "`nHardened installation complete! No browser extensions needed." -ForegroundColor Green
-Write-Host "  Desktop GUI: $ShortcutPath (locked & self-healing)"
+Write-Host "  Desktop App: $ShortcutPath (locked & self-healing; opens directly with no password)"
 Write-Host "  Services:    TimeTrackerSvc + TimeTrackerWatchdogSvc (LocalSystem, Automatic)"
 Write-Host "  Browser:     Native Windows UI Automation (Chrome, Edge, Brave, Opera, Vivaldi, Firefox)"
-Write-Host "  Dashboard:   http://$BindAddr (Master Password required)"

@@ -121,8 +121,8 @@ Setup & Lifecycle:
   install-service     Register LocalSystem Windows Services + NTFS ACL hardening (Admin)
   uninstall-service   Stop & remove Windows Services (Master Password + Admin required)
 
-Inspection & Export (Master Password required):
-  gui                 Open the minimal local desktop GUI window
+Inspection & Export:
+  gui                 Open the local Windows Explorer-style desktop GUI
   status              Show live daemon, watchdog, native browser UIA, and DB status
   report              Print daily summary, app usage, browser history, or tamper log
   export              Export logs as CSV or JSON (activity, browser, tamper, all)
@@ -133,8 +133,8 @@ Internal / Background Modes:
   watchdog            Run paired self-healing watchdog
   verify-password     Verify Master Password (exit 0 if valid; used by uninstaller)
 
-Dashboard:
-  Local web UI runs at http://127.0.0.1:47821 (Master Password protected)
+Desktop App:
+  Open ScreenLog directly from the pinned Desktop shortcut (no browser UI)
 `, appVersion)
 }
 
@@ -244,7 +244,7 @@ func cmdSetup(args []string) error {
 	fmt.Printf("Setup complete!\n")
 	fmt.Printf("  Config:    %s\n", config.ConfigPath(cfg.DataDir))
 	fmt.Printf("  Database:  %s\n", cfg.DBPath)
-	fmt.Printf("  Dashboard: http://%s\n", cfg.BindAddr)
+	fmt.Printf("  Local IPC: %s (desktop GUI only)\n", cfg.BindAddr)
 	return nil
 }
 
@@ -267,14 +267,14 @@ func cmdStart(args []string) error {
 			return fmt.Errorf("start %s: %w", config.MainServiceName, err)
 		}
 		_ = platform.StartWindowsService(config.WatchdogServiceName)
-		fmt.Printf("Started Windows services (%s & %s). Dashboard: http://%s\n",
-			config.MainServiceName, config.WatchdogServiceName, cfg.BindAddr)
+		fmt.Printf("Started Windows services (%s & %s). Open the ScreenLog shortcut on your Desktop.\n",
+			config.MainServiceName, config.WatchdogServiceName)
 		return nil
 	}
 
 	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
 	if client.Healthy() {
-		fmt.Printf("TimeTracker daemon is already running at http://%s\n", cfg.BindAddr)
+		fmt.Println("ScreenLog daemon is already running. Open the ScreenLog shortcut on your Desktop.")
 		return nil
 	}
 
@@ -295,7 +295,7 @@ func cmdStart(args []string) error {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	fmt.Printf("TimeTracker started (daemon pid=%d, paired watchdog active).\nDashboard: http://%s\n", pid, cfg.BindAddr)
+	fmt.Printf("ScreenLog started (daemon pid=%d, paired watchdog active).\nOpen the ScreenLog shortcut on your Desktop.\n", pid)
 	return nil
 }
 

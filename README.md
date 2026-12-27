@@ -18,7 +18,7 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
    ```powershell
    irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1 | iex
    ```
-3. When prompted, enter and confirm your **Master Password** (minimum 8 characters). You will need this password to view the dashboard, export logs, pause tracking, or uninstall.
+3. When prompted, enter and confirm your **Master Password** (minimum 8 characters). This protects stopping, pausing, or uninstalling ScreenLog — viewing the local desktop dashboard itself requires **no password**.
 
 #### Portable User Mode (No Admin Rights Needed)
 1. Open a regular **PowerShell** window.
@@ -84,19 +84,14 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 
 ---
 
-## 3. Using the Local Minimal GUI, Web Dashboard, CLI, and Uninstaller
+## 3. Using the Local Desktop App, CLI, and Uninstaller
 
-### Local Minimal Desktop GUI (`ScreenLog` Desktop Shortcut)
-Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the native minimal dark-mode GUI (`screenlog-gui.exe`, zero console window, `< 6 MB` RAM):
-- **Protected & Unremovable:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
-- **Minimal Interface:** Unlock with your Master Password to view 24h Active/Idle totals, live foreground activity, top apps, top websites, pause/resume controls, and a one-click **Web UI** button to open the full browser dashboard.
-
-### Full Web Dashboard
-Open your browser and visit:
-```text
-http://127.0.0.1:47821
-```
-Sign in with your **Master Password** to view active/idle totals, daily charts, app usage, browser history (URLs & titles), consolidated sessions, tamper audit logs, and CSV/JSON exports.
+### Local Desktop App (`ScreenLog` Desktop Shortcut — Windows Explorer Style)
+Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the local Windows File Explorer-style desktop GUI (`screenlog-gui.exe`):
+- **No Password Needed to View:** Opens straight into your local activity dashboard with **zero login prompt**.
+- **Local Desktop Only (No Browser UI):** There is no browser dashboard; the activity dashboard opens exclusively from the Desktop app.
+- **Windows File Explorer Layout:** Familiar top Command Bar (`Refresh`, `Today / 7 Days / 30 Days`, `Export CSV`), Address Breadcrumb & live Search Bar, Left `Quick access` Navigation Pane (`Overview`, `App Usage`, `Web Domains`, `Browser History`, `Sessions`, `Audit Log`), native Explorer-themed Details ListView, and bottom Status Bar.
+- **Protected & Unremovable Shortcut:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
 
 ### CLI Commands
 From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LOCALAPPDATA%\ScreenLog` in Portable Mode):
@@ -185,7 +180,7 @@ ScreenLog/
 ├── internal/
 │   ├── auth/password.go               # Argon2id PHC hashing, constant-time verify, rate limiter, HMAC shutdown tokens
 │   ├── config/config.go               # Atomic config.json & portable/ProgramData path resolution
-│   ├── gui/                           # Minimal dark-mode native Win32 GUI & loopback API client
+│   ├── gui/                           # Local-only Windows File Explorer-style native Win32 GUI & loopback API client
 │   ├── storage/
 │   │   ├── schema.sql                 # SQLite CREATE TABLE & 30-day query indexes
 │   │   └── sqlite.go                  # WAL store, crash recovery, session consolidation, 30-day purge, CSV/JSON export
@@ -202,7 +197,6 @@ ScreenLog/
 │   │   ├── server.go                  # Loopback-only 127.0.0.1 HTTP API & dashboard auth
 │   │   └── client.go                  # Local IPC client for CLI, agent, watchdog
 │   ├── watchdog/watchdog.go           # Paired process & Windows Service self-healing supervision
-│   └── web/static/index.html          # Zero-dependency offline password-protected web dashboard
 └── scripts/
     ├── web-install.ps1                # One-line GitHub Release remote installer (no clone/Go required)
     ├── build.ps1                      # Builds static timetracker.exe, screenlog-gui.exe & USB portable bundle
