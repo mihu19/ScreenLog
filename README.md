@@ -70,7 +70,24 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 
 ---
 
-## 2. Service Mode vs. Portable Mode
+## 2. Update Without Uninstalling
+
+To update an existing installation to the latest GitHub Release **in place** (preserving your Master Password, settings, and all 30-day activity history):
+
+- **Service Mode (Admin PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1 | iex
+  ```
+- **Portable User Mode (Regular PowerShell):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1))) -PortableUserMode
+  ```
+
+Enter your Master Password once when prompted to authorize the temporary restart — ScreenLog downloads the latest release, swaps the binaries cleanly, and restarts automatically.
+
+---
+
+## 3. Service Mode vs. Portable Mode
 
 | Feature | Hardened Service Mode (Default) | Portable User Mode (`-PortableUserMode`) |
 | --- | --- | --- |
@@ -84,14 +101,14 @@ Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](ht
 
 ---
 
-## 3. Using the Local Desktop App, CLI, and Uninstaller
+## 4. Using the Local Desktop App, CLI, and Uninstaller
 
 ### Local Desktop App (`ScreenLog` Desktop Shortcut — Windows Explorer Style)
 Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the local Windows File Explorer-style desktop GUI (`screenlog-gui.exe`):
 - **No Password Needed to View:** Opens straight into your local activity dashboard with **zero login prompt**.
 - **Local Desktop Only (No Browser UI):** There is no browser dashboard; the activity dashboard opens exclusively from the Desktop app.
-- **Windows File Explorer Layout:** Familiar top Command Bar (`Refresh`, `Today / 7 Days / 30 Days`, `Export CSV`), Address Breadcrumb & live Search Bar, Left `Quick access` Navigation Pane (`Overview`, `App Usage`, `Web Domains`, `Browser History`, `Sessions`, `Audit Log`), native Explorer-themed Details ListView, and bottom Status Bar.
-- **Protected & Unremovable Shortcut:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds** and logs a `SHORTCUT_RESTORED` event in the tamper audit log. It is only removed during a Master-Password-authorized uninstall.
+- **Windows File Explorer Layout:** Clean top Command Bar (`Refresh`, `Today / 7 Days / 30 Days`, `Active` status badge), Address Breadcrumb & live Search Bar, Left `Quick access` Navigation Pane (`Overview`, `App Usage`, `Web Domains`, `Browser History`, `Sessions`), native Explorer-themed Details ListView, and bottom Status Bar (`screenlog-gui.exe` is excluded from App Usage).
+- **Protected & Unremovable Shortcut:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds**. It is only removed during a Master-Password-authorized uninstall.
 
 ### CLI Commands
 From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LOCALAPPDATA%\ScreenLog` in Portable Mode):
@@ -123,7 +140,7 @@ From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LO
 
 ---
 
-## 4. Architecture Overview
+## 5. Architecture Overview
 
 ### Chosen Stack
 - **Language:** **Go 1.26** (`CGO_ENABLED=0 -trimpath -ldflags "-s -w"`) compiled to a single static Windows binary (`~11 MB`, `< 25 MB` RAM, `< 1%` average CPU, zero Python/Node/.NET/DLL dependencies).
@@ -150,7 +167,7 @@ Tracks active browser tab **URLs and page titles directly from Windows** with **
 
 ---
 
-## 5. Building from Source & Publishing New Releases
+## 6. Building from Source & Publishing New Releases
 
 ### Build Locally
 Requires **Go 1.26+** on Windows:
@@ -169,7 +186,7 @@ git push origin v1.0.1
 
 ---
 
-## 6. Project Layout
+## 7. Project Layout
 
 ```text
 ScreenLog/
@@ -199,6 +216,7 @@ ScreenLog/
 │   ├── watchdog/watchdog.go           # Paired process & Windows Service self-healing supervision
 └── scripts/
     ├── web-install.ps1                # One-line GitHub Release remote installer (no clone/Go required)
+    ├── web-update.ps1                 # One-line in-place updater (no uninstall/reinstall required)
     ├── build.ps1                      # Builds static timetracker.exe, screenlog-gui.exe & USB portable bundle
     ├── install.ps1                    # Hardened Windows Service + NTFS ACL + protected Desktop shortcut installer
     └── uninstall.ps1                  # Master-password-gated uninstaller (unlocks & removes Desktop shortcut)
