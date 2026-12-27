@@ -1,17 +1,21 @@
 package gui
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
+const localGUIHeader = "X-ScreenLog-GUI"
+
 // Client communicates with the local ScreenLog daemon over loopback HTTP.
+// No browser UI is used and no password is needed to view local activity data.
 type Client struct {
 	baseURL string
 	http    *http.Client
@@ -24,81 +28,49 @@ func NewClient(bindAddr string) *Client {
 	if !strings.HasPrefix(bindAddr, "http://") && !strings.HasPrefix(bindAddr, "https://") {
 		bindAddr = "http://" + bindAddr
 	}
-	jar, _ := cookiejar.New(nil)
 	return &Client{
 		baseURL: strings.TrimRight(bindAddr, "/"),
-		http: &http.Client{
-			Timeout: 4 * time.Second,
-			Jar:     jar,
-		},
+		http:    &http.Client{Timeout: 5 * time.Second},
 	}
 }
 
-func (c *Client) BaseURL() string {
-	return c.baseURL
-}
-
-func (c *Client) Health() bool {
-	resp, err := c.http.Get(c.baseURL + "/api/v1/health")
+func (c *Client) doGet(path string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	req.Header.Set(localGUIHeader, "1")
+	return c.http.Do(req)
 }
 
-func (c *Client) Login(password string) error {
-	payload, _ := json.Marshal(map[string]string{"password": password})
-	resp, err := c.http.Post(c.baseURL+"/api/v1/auth/login", "application/json", bytes.NewReader(payload))
-	if err != nil {
-		return errors.New("cannot reach ScreenLog daemon (is it running?)")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	var errResp struct {
-		Error string `json:"error"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&errResp)
-	if errResp.Error != "" {
-		return errors.New(errResp.Error)
-	}
-	return fmt.Errorf("login failed (HTTP %d)", resp.StatusCode)
-}
-
-func (c *Client) Logout() {
-	resp, err := c.http.Post(c.baseURL+"/api/v1/auth/logout", "application/json", nil)
-	if err == nil {
-		resp.Body.Close()
-	}
-}
-
-func (c *Client) SetPaused(pause bool) error {
-	ep := "/api/v1/control/resume"
-	if pause {
-		ep = "/api/v1/control/pause"
-	}
-	resp, err := c.http.Post(c.baseURL+ep, "application/json", nil)
+func (c *Client) getJSON(path string, out any) error {
+	resp, err := c.doGet(path)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return ErrUnauthorized
-	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("request failed (HTTP %d)", resp.StatusCode)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return nil
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-var ErrUnauthorized = errors.New("session expired")
+type DailyItem struct {
+	Date           string `json:"date"`
+	ActiveSeconds  int64  `json:"active_seconds"`
+	IdleSeconds    int64  `json:"idle_seconds"`
+	SessionCount   int64  `json:"session_count"`
+	BrowserEvents  int64  `json:"browser_events"`
+	TopProcess     string `json:"top_process"`
+	TamperEventCnt int64  `json:"tamper_events"`
+}
 
 type AppItem struct {
-	ProcessName  string  `json:"process_name"`
-	TotalSeconds int64   `json:"total_seconds"`
-	Percentage   float64 `json:"percentage"`
+	ProcessName     string  `json:"process_name"`
+	TotalSeconds    int64   `json:"total_seconds"`
+	SessionCount    int64   `json:"session_count"`
+	Percentage      float64 `json:"percentage"`
+	LastWindowTitle string  `json:"last_window_title"`
 }
 
 type DomainItem struct {
@@ -107,7 +79,37 @@ type DomainItem struct {
 	VisitCount   int64  `json:"visit_count"`
 }
 
-type DashboardSnapshot struct {
+type BrowserItem struct {
+	ID          int64  `json:"id"`
+	Timestamp   string `json:"timestamp"`
+	Browser     string `json:"browser"`
+	URL         string `json:"url"`
+	Domain      string `json:"domain"`
+	PageTitle   string `json:"page_title"`
+	IsIncognito bool   `json:"is_incognito"`
+	Source      string `json:"source"`
+}
+
+type SessionItem struct {
+	ID              int64  `json:"id"`
+	StartTime       string `json:"start_time"`
+	DurationSeconds int64  `json:"duration_seconds"`
+	ProcessName     string `json:"process_name"`
+	WindowTitle     string `json:"window_title"`
+	Domain          string `json:"domain"`
+	IsIdle          bool   `json:"is_idle"`
+	TrackingSource  string `json:"tracking_source"`
+}
+
+type TamperItem struct {
+	ID        int64  `json:"id"`
+	Timestamp string `json:"timestamp"`
+	EventType string `json:"event_type"`
+	Severity  string `json:"severity"`
+	Details   string `json:"details"`
+}
+
+type ExplorerSnapshot struct {
 	Online         bool
 	Paused         bool
 	ServiceMode    bool
@@ -121,27 +123,19 @@ type DashboardSnapshot struct {
 	SessionCount   int64
 	BrowserCount   int64
 	TamperCount    int64
-	TopApps        []AppItem
-	TopDomains     []DomainItem
+	Days           []DailyItem
+	Apps           []AppItem
+	Domains        []DomainItem
+	Browser        []BrowserItem
+	Sessions       []SessionItem
+	Tamper         []TamperItem
 	UpdatedAt      time.Time
 }
 
-func (c *Client) getJSON(path string, out any) error {
-	resp, err := c.http.Get(c.baseURL + path)
-	if err != nil {
-		return err
+func (c *Client) FetchAll(days int, search string) (*ExplorerSnapshot, error) {
+	if days <= 0 {
+		days = 7
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return ErrUnauthorized
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
-}
-
-func (c *Client) FetchDashboard() (*DashboardSnapshot, error) {
 	var statusResp struct {
 		Engine struct {
 			Paused         bool   `json:"paused"`
@@ -165,25 +159,40 @@ func (c *Client) FetchDashboard() (*DashboardSnapshot, error) {
 	}
 
 	var dailyResp struct {
-		Days []struct {
-			Date          string `json:"date"`
-			ActiveSeconds int64  `json:"active_seconds"`
-			IdleSeconds   int64  `json:"idle_seconds"`
-		} `json:"days"`
+		Days []DailyItem `json:"days"`
 	}
-	_ = c.getJSON("/api/v1/reports/daily?days=1", &dailyResp)
+	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/daily?days=%d", days), &dailyResp)
 
 	var appsResp struct {
 		Apps []AppItem `json:"apps"`
 	}
-	_ = c.getJSON("/api/v1/reports/apps?days=1", &appsResp)
+	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/apps?days=%d", days), &appsResp)
 
 	var domainsResp struct {
 		Domains []DomainItem `json:"domains"`
 	}
-	_ = c.getJSON("/api/v1/reports/domains?days=1", &domainsResp)
+	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/domains?days=%d", days), &domainsResp)
 
-	snap := &DashboardSnapshot{
+	var browserResp struct {
+		Events []BrowserItem `json:"events"`
+	}
+	browserQ := fmt.Sprintf("/api/v1/reports/browser?days=%d&limit=300", days)
+	if strings.TrimSpace(search) != "" {
+		browserQ += "&search=" + url.QueryEscape(strings.TrimSpace(search))
+	}
+	_ = c.getJSON(browserQ, &browserResp)
+
+	var sessionsResp struct {
+		Sessions []SessionItem `json:"sessions"`
+	}
+	_ = c.getJSON(fmt.Sprintf("/api/v1/reports/sessions?days=%d&limit=300", days), &sessionsResp)
+
+	var tamperResp struct {
+		Events []TamperItem `json:"events"`
+	}
+	_ = c.getJSON("/api/v1/reports/tamper?limit=200", &tamperResp)
+
+	snap := &ExplorerSnapshot{
 		Online:         true,
 		Paused:         statusResp.Engine.Paused,
 		ServiceMode:    statusResp.Config.ServiceMode,
@@ -195,6 +204,12 @@ func (c *Client) FetchDashboard() (*DashboardSnapshot, error) {
 		SessionCount:   statusResp.Stats.SessionCount,
 		BrowserCount:   statusResp.Stats.BrowserCount,
 		TamperCount:    statusResp.Stats.TamperCount,
+		Days:           dailyResp.Days,
+		Apps:           appsResp.Apps,
+		Domains:        domainsResp.Domains,
+		Browser:        browserResp.Events,
+		Sessions:       sessionsResp.Sessions,
+		Tamper:         tamperResp.Events,
 		UpdatedAt:      time.Now(),
 	}
 
@@ -202,18 +217,46 @@ func (c *Client) FetchDashboard() (*DashboardSnapshot, error) {
 		snap.ActiveSeconds += d.ActiveSeconds
 		snap.IdleSeconds += d.IdleSeconds
 	}
-	if len(appsResp.Apps) > 5 {
-		snap.TopApps = appsResp.Apps[:5]
-	} else {
-		snap.TopApps = appsResp.Apps
-	}
-	if len(domainsResp.Domains) > 4 {
-		snap.TopDomains = domainsResp.Domains[:4]
-	} else {
-		snap.TopDomains = domainsResp.Domains
-	}
 
 	return snap, nil
+}
+
+// ExportCSV saves a CSV export directly into the user's Downloads folder (or home folder).
+func (c *Client) ExportCSV(kind string, days int) (string, error) {
+	if kind == "" {
+		kind = "activity"
+	}
+	if days <= 0 {
+		days = 7
+	}
+	resp, err := c.doGet(fmt.Sprintf("/api/v1/export?format=csv&kind=%s&days=%d", url.QueryEscape(kind), days))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("export failed (HTTP %d)", resp.StatusCode)
+	}
+
+	outDir := filepath.Join(os.Getenv("USERPROFILE"), "Downloads")
+	if fi, err := os.Stat(outDir); err != nil || !fi.IsDir() {
+		outDir = os.Getenv("USERPROFILE")
+		if outDir == "" {
+			outDir = "."
+		}
+	}
+	fname := fmt.Sprintf("screenlog-%s-%s.csv", kind, time.Now().Format("20060102-150405"))
+	fullPath := filepath.Join(outDir, fname)
+
+	f, err := os.Create(fullPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		return "", err
+	}
+	return fullPath, nil
 }
 
 func FormatDuration(sec int64) string {
@@ -224,10 +267,10 @@ func FormatDuration(sec int64) string {
 	m := (sec % 3600) / 60
 	s := sec % 60
 	if h > 0 {
-		return fmt.Sprintf("%dh %dm", h, m)
+		return fmt.Sprintf("%dh %02dm", h, m)
 	}
 	if m > 0 {
-		return fmt.Sprintf("%dm %ds", m, s)
+		return fmt.Sprintf("%dm %02ds", m, s)
 	}
 	return fmt.Sprintf("%ds", s)
 }
