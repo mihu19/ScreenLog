@@ -79,3 +79,8 @@ func InstallWindowsService(_, _, _, _ string, _ ...string) error { return errors
 func StartWindowsService(_ string) error                         { return errors.New("windows only") }
 func QueryWindowsServiceRunning(_ string) (bool, error)          { return false, errors.New("windows only") }
 func StopAndRemoveWindowsService(_ string) error                 { return errors.New("windows only") }
+func DesktopShortcutPath(_ bool) string                          { return "" }
+func EnsureProtectedDesktopShortcut(_, _, _, _ string, _ bool) (bool, error) {
+	return false, nil
+}
+func RemoveProtectedDesktopShortcut(_ string) error { return nil }
