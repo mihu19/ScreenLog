@@ -1,10 +1,128 @@
-# TimeTracker — Standalone Tamper-Resistant Activity & Browser Tracker
+# ScreenLog — Standalone Tamper-Resistant Activity & Browser Tracker
 
-A 100% local, offline-first, standalone desktop application compiled to a **single native Go binary** (`timetracker.exe`, `CGO_ENABLED=0`, zero external runtimes, **zero browser extensions**) that silently tracks active windows, idle time, and browser tab URLs/titles with a rolling 30-day SQLite retention policy and Master Password protection.
+A 100% local, offline-first, standalone Windows application compiled to a **single native Go binary** (`timetracker.exe`, `CGO_ENABLED=0`, zero external runtimes, **zero browser extensions**) that silently tracks active windows, idle time, and browser tab URLs/titles with a rolling 30-day SQLite retention policy and Master Password protection.
 
 ---
 
-## 1. Architecture Overview
+## 1. Install on Any Windows Computer (No Git or Go Required)
+
+Choose whichever deployment option fits your target computer:
+
+### Option A — One-Line PowerShell Install (Fastest, Requires Internet)
+
+Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](https://github.com/mihu19/ScreenLog/releases/latest), verifies its SHA-256 checksum, and runs the installer automatically.
+
+#### Hardened Service Mode (Recommended — Admin PowerShell)
+1. Press `Win + X` → **Terminal (Admin)** or **Windows PowerShell (Admin)**.
+2. Run:
+   ```powershell
+   irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1 | iex
+   ```
+3. When prompted, enter and confirm your **Master Password** (minimum 8 characters). You will need this password to view the dashboard, export logs, pause tracking, or uninstall.
+
+#### Portable User Mode (No Admin Rights Needed)
+1. Open a regular **PowerShell** window.
+2. Run:
+   ```powershell
+   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1))) -PortableUserMode
+   ```
+3. Enter and confirm your **Master Password** when prompted. Files are installed into `%LOCALAPPDATA%\ScreenLog`.
+
+---
+
+### Option B — Download ZIP Manually (No Cloning, Works Without `irm | iex`)
+
+1. Go to [Releases](https://github.com/mihu19/ScreenLog/releases/latest) and download **`ScreenLog-Portable.zip`**.
+2. Right-click `ScreenLog-Portable.zip` → **Properties** → check **Unblock** (if shown) → **OK**, then **Extract All...**.
+3. Open **PowerShell** inside the extracted folder (as **Administrator** for Service Mode, or standard user for Portable Mode) and run:
+   - **Hardened Service Mode (Admin):**
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\install.ps1
+     ```
+   - **Portable User Mode (No Admin):**
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\install.ps1 -PortableUserMode
+     ```
+4. Set your **Master Password** when prompted.
+
+> **Note:** Using `powershell -ExecutionPolicy Bypass -File .\install.ps1` prevents Windows' default *"running scripts is disabled on this system"* error on fresh machines.
+
+---
+
+### Option C — Offline / USB Stick Deployment (Zero Internet on Target PC)
+
+1. Either download `ScreenLog-Portable.zip` once from [Releases](https://github.com/mihu19/ScreenLog/releases/latest) and extract it onto a USB drive, **or** build it locally on your dev PC:
+   ```powershell
+   .\scripts\build.ps1
+   ```
+   and copy the `dist\TimeTracker-Portable\` folder onto a USB drive.
+2. Plug the USB drive into any offline Windows PC and run:
+   - **Hardened Service Mode (Admin PowerShell):**
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\install.ps1
+     ```
+     *(After installation finishes, you can unplug the USB drive — everything is copied to `C:\Program Files\TimeTracker`.)*
+   - **Portable User Mode (No Admin):**
+     Copy the USB folder onto the PC (for example, `C:\Users\<Name>\AppData\Local\ScreenLog`) first so the auto-start entry stays valid after unplugging the USB, then run:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\install.ps1 -PortableUserMode
+     ```
+
+---
+
+## 2. Service Mode vs. Portable Mode
+
+| Feature | Hardened Service Mode (Default) | Portable User Mode (`-PortableUserMode`) |
+| --- | --- | --- |
+| **Admin Required** | Yes | No |
+| **Install Location** | `C:\Program Files\TimeTracker` | `%LOCALAPPDATA%\ScreenLog` (or extracted folder) |
+| **Data & DB Location** | `C:\ProgramData\TimeTracker` | `<InstallFolder>\data` |
+| **Auto-Start** | `LocalSystem` Windows Services (`Automatic`) + logon task | Current-user Registry `Run` key |
+| **Tamper Resistance** | Locked NTFS ACLs, locked service DACLs, paired self-healing services | Hardened process DACLs + paired watchdog auto-respawn |
+| **Uninstall Protection** | Master Password + Admin required | Master Password required |
+
+---
+
+## 3. Using the Dashboard, CLI, and Uninstaller
+
+### Web Dashboard
+Open your browser and visit:
+```text
+http://127.0.0.1:47821
+```
+Sign in with your **Master Password** to view active/idle totals, daily charts, app usage, browser history (URLs & titles), consolidated sessions, tamper audit logs, and CSV/JSON exports.
+
+### CLI Commands
+From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LOCALAPPDATA%\ScreenLog` in Portable Mode):
+```powershell
+.\timetracker.exe status
+.\timetracker.exe report --view summary --days 7
+.\timetracker.exe report --view apps --days 7
+.\timetracker.exe report --view browser --days 7
+.\timetracker.exe report --view tamper
+.\timetracker.exe export --format csv --kind activity --days 30 --out activity.csv
+.\timetracker.exe export --format json --kind all --days 30 --out backup.json
+.\timetracker.exe pause
+.\timetracker.exe resume
+.\timetracker.exe passwd
+```
+*(In Portable Mode, pass `--data-dir .\data` if invoking from outside the folder.)*
+
+### Uninstall (Master Password Required)
+- **Hardened Service Mode (Admin PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "C:\Program Files\TimeTracker\uninstall.ps1"
+  ```
+  Add `-PurgeData` to also delete the SQLite database and config in `C:\ProgramData\TimeTracker`.
+- **Portable User Mode:**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ScreenLog\uninstall.ps1" -PortableUserMode
+  ```
+  Add `-PurgeData` to also delete the `data` folder.
+
+---
+
+## 4. Architecture Overview
 
 ### Chosen Stack
 - **Language:** **Go 1.26** (`CGO_ENABLED=0 -trimpath -ldflags "-s -w"`) compiled to a single static Windows binary (`~11 MB`, `< 25 MB` RAM, `< 1%` average CPU, zero Python/Node/.NET/DLL dependencies).
@@ -13,7 +131,7 @@ A 100% local, offline-first, standalone desktop application compiled to a **sing
 - **OS Abstraction Layer (`internal/platform`):** All Win32 hooks, COM UI Automation, Windows SCM services, and NTFS ACLs live behind clean Go interfaces (`ActivityMonitor`, `BrowserTabExtractor`) with `_windows.go` and `_other.go` files so macOS/Linux backends can be added cleanly.
 
 ### Native Extension-Free Browser Tab Tracking
-TimeTracker tracks active browser tab **URLs and page titles directly from Windows** with **no browser extensions to install, pair, or tamper with**:
+Tracks active browser tab **URLs and page titles directly from Windows** with **no browser extensions to install, pair, or tamper with**:
 - Supports **Chrome, Edge, Brave, Opera, Vivaldi, Arc, Firefox** (and Firefox forks like Waterfox/LibreWolf/Zen).
 - Uses a pure-Go COM **Windows UI Automation (`IUIAutomation`)** client (`internal/platform/win_uia_windows.go`) running on a dedicated MTA thread:
   1. **Address Bar Extraction:** Queries `Edit` controls via `AutomationId` (e.g., Firefox's `urlbar-input`), localized address-bar `Name` patterns, and URL pattern heuristics to read the exact URL via `UIA_ValueValuePropertyId`.
@@ -22,19 +140,39 @@ TimeTracker tracks active browser tab **URLs and page titles directly from Windo
   4. **Zero-Load Caching:** Only invokes UIA when a browser window is focused and either the window handle/title changes (caught immediately via `SetWinEventHook`) or every 2 seconds.
 
 ### Process Model (Service + Watchdog + Session 0 Bridge)
-1. **Hardened Service Mode (`install.ps1`):**
+1. **Hardened Service Mode:**
    - **`TimeTrackerSvc` (`LocalSystem`, `Automatic`):** Owns the SQLite database (`C:\ProgramData\TimeTracker\activity.db`), Argon2id config (`config.json`), authenticated `127.0.0.1:47821` dashboard/API, 30-day retention loop, and supervises both peers.
    - **`TimeTrackerWatchdogSvc` (`LocalSystem`, `Automatic`):** Monitors `TimeTrackerSvc` every 2 seconds via Windows SCM + health probe; restarts it immediately and logs `WATCHDOG_RESTART` if stopped without an HMAC-signed master-password shutdown token. Conversely, `TimeTrackerSvc` restarts `TimeTrackerWatchdogSvc` if killed. Both services have SCM crash recovery (`1s / 2s / 5s`) and locked service DACLs (`sc sdset`).
    - **`timetracker.exe agent` (Interactive User Session):** Launched into the active desktop session by `TimeTrackerSvc` via `WTSQueryUserToken` + `CreateProcessAsUser` (plus Task Scheduler logon fallback) to bridge Windows Session 0 isolation. Runs `SetWinEventHook`, `GetLastInputInfo`, power/lid/lock listeners, and Windows UI Automation, posting snapshots over loopback authenticated with `X-TT-Internal-Secret`.
-2. **Portable Standalone Mode (`timetracker start` or `install.ps1 -PortableUserMode`):**
+2. **Portable Standalone Mode:**
    - Runs paired hidden `daemon` and `watchdog` processes with hardened process DACLs (blocking unauthorized `Stop-Process` / Task Manager termination by standard users) and mutual ~2-second auto-respawn.
 
 ---
 
-## 2. Project Layout
+## 5. Building from Source & Publishing New Releases
+
+### Build Locally
+Requires **Go 1.26+** on Windows:
+```powershell
+go test ./...
+.\scripts\build.ps1
+```
+This outputs `dist\TimeTracker-Portable\` with `timetracker.exe`, `install.ps1`, `uninstall.ps1`, and `README.md`.
+
+### Publish a New GitHub Release
+Tag and push a version to trigger the GitHub Actions workflow (`.github/workflows/release.yml`), which runs tests, builds `ScreenLog-Portable.zip` + `checksums.txt`, and publishes a Release automatically:
+```powershell
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+---
+
+## 6. Project Layout
 
 ```text
-Time_Tracker/
+ScreenLog/
+├── .github/workflows/release.yml      # Automated Windows binary & GitHub Release workflow
 ├── cmd/timetracker/main.go            # Single unified portable CLI, daemon, agent, watchdog, SCM service
 ├── internal/
 │   ├── auth/password.go               # Argon2id PHC hashing, constant-time verify, rate limiter, HMAC shutdown tokens
@@ -56,43 +194,8 @@ Time_Tracker/
 │   ├── watchdog/watchdog.go           # Paired process & Windows Service self-healing supervision
 │   └── web/static/index.html          # Zero-dependency offline password-protected web dashboard
 └── scripts/
+    ├── web-install.ps1                # One-line GitHub Release remote installer (no clone/Go required)
     ├── build.ps1                      # Builds static timetracker.exe & USB portable bundle
     ├── install.ps1                    # Hardened Windows Service + NTFS ACL installer (or -PortableUserMode)
     └── uninstall.ps1                  # Master-password-gated uninstaller
 ```
-
----
-
-## 3. Build & Deployment Guide
-
-### Build the Single Portable Bundle
-```powershell
-.\scripts\build.ps1
-```
-Outputs `dist\TimeTracker-Portable\` containing just `timetracker.exe`, `install.ps1`, `uninstall.ps1`, and `README.md`. Copy onto a USB drive and deploy anywhere with zero prerequisites.
-
-### Deploy on Any Windows PC
-- **Hardened Production Mode (Admin PowerShell):**
-  ```powershell
-  .\install.ps1
-  ```
-- **Portable User Mode (No Admin Required):**
-  ```powershell
-  .\install.ps1 -PortableUserMode
-  ```
-- **Password-Gated Uninstall:**
-  ```powershell
-  .\uninstall.ps1
-  ```
-
-### Inspect Logs & Local Dashboard
-- Open `http://127.0.0.1:47821` in any browser and sign in with your Master Password, or use the CLI:
-  ```powershell
-  .\timetracker.exe status
-  .\timetracker.exe report --view summary --days 7
-  .\timetracker.exe report --view apps --days 7
-  .\timetracker.exe report --view browser --days 7
-  .\timetracker.exe report --view tamper
-  .\timetracker.exe export --format csv --kind activity --days 30 --out activity.csv
-  .\timetracker.exe export --format json --kind all --days 30 --out backup.json
-  ```
