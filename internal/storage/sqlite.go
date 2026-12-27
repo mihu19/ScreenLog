@@ -1,0 +1,792 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+// SQLiteTimeFormat is UTC YYYY-MM-DD HH:MM:SS, directly comparable with SQLite datetime('now', '-30 days').
+const SQLiteTimeFormat = "2006-01-02 15:04:05"
+
+func FormatTime(t time.Time) string {
+	return t.UTC().Format(SQLiteTimeFormat)
+}
+
+// ExtractDomain extracts a normalized hostname from a URL string.
+func ExtractDomain(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	if !strings.Contains(rawURL, "://") {
+		if strings.HasPrefix(rawURL, "about:") || strings.HasPrefix(rawURL, "chrome:") || strings.HasPrefix(rawURL, "edge:") || strings.HasPrefix(rawURL, "file:") {
+			return strings.SplitN(rawURL, ":", 2)[0]
+		}
+		rawURL = "https://" + rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	return host
+}
+
+type ActivitySession struct {
+	ID              int64  `json:"id"`
+	StartTime       string `json:"start_time"`
+	EndTime         string `json:"end_time"`
+	DurationSeconds int64  `json:"duration_seconds"`
+	ProcessName     string `json:"process_name"`
+	ExecutablePath  string `json:"executable_path"`
+	WindowTitle     string `json:"window_title"`
+	URL             string `json:"url"`
+	Domain          string `json:"domain"`
+	IsIdle          bool   `json:"is_idle"`
+	IsIncognito     bool   `json:"is_incognito"`
+	TrackingSource  string `json:"tracking_source"`
+	MonitorID       string `json:"monitor_id"`
+	IsClosed        bool   `json:"is_closed"`
+}
+
+type BrowserEvent struct {
+	ID          int64  `json:"id"`
+	Timestamp   string `json:"timestamp"`
+	Browser     string `json:"browser"`
+	EventType   string `json:"event_type"`
+	URL         string `json:"url"`
+	Domain      string `json:"domain"`
+	PageTitle   string `json:"page_title"`
+	IsIncognito bool   `json:"is_incognito"`
+	Source      string `json:"source"`
+}
+
+type TamperEvent struct {
+	ID        int64  `json:"id"`
+	Timestamp string `json:"timestamp"`
+	EventType string `json:"event_type"`
+	Severity  string `json:"severity"`
+	Details   string `json:"details"`
+}
+
+type DailySummary struct {
+	Date           string `json:"date"`
+	ActiveSeconds  int64  `json:"active_seconds"`
+	IdleSeconds    int64  `json:"idle_seconds"`
+	SessionCount   int64  `json:"session_count"`
+	BrowserEvents  int64  `json:"browser_events"`
+	TopProcess     string `json:"top_process"`
+	TamperEventCnt int64  `json:"tamper_events"`
+}
+
+type AppUsageSummary struct {
+	ProcessName     string  `json:"process_name"`
+	TotalSeconds    int64   `json:"total_seconds"`
+	SessionCount    int64   `json:"session_count"`
+	Percentage      float64 `json:"percentage"`
+	LastWindowTitle string  `json:"last_window_title"`
+}
+
+type DomainUsageSummary struct {
+	Domain       string `json:"domain"`
+	TotalSeconds int64  `json:"total_seconds"`
+	VisitCount   int64  `json:"visit_count"`
+}
+
+type PurgeResult struct {
+	DeletedSessions int64  `json:"deleted_sessions"`
+	DeletedBrowser  int64  `json:"deleted_browser"`
+	DeletedTamper   int64  `json:"deleted_tamper"`
+	Vacuumed        bool   `json:"vacuumed"`
+	RanAt           string `json:"ran_at"`
+}
+
+type DBStats struct {
+	DBPath       string `json:"db_path"`
+	DBSizeBytes  int64  `json:"db_size_bytes"`
+	WALSizeBytes int64  `json:"wal_size_bytes"`
+	SessionCount int64  `json:"session_count"`
+	BrowserCount int64  `json:"browser_count"`
+	TamperCount  int64  `json:"tamper_count"`
+	OldestRecord string `json:"oldest_record"`
+	LastPurgeAt  string `json:"last_purge_at"`
+}
+
+type Store struct {
+	mu     sync.Mutex
+	db     *sql.DB
+	dbPath string
+}
+
+// Open initializes the SQLite database in WAL mode with low-memory pragmas and applies schema.
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)",
+		filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA temp_store=MEMORY;",
+		"PRAGMA cache_size=-4000;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+
+	s := &Store{db: db, dbPath: dbPath}
+	_ = s.SetMeta("schema_version", "2")
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE);")
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// RecoverUnclosedSessions seals sessions left open by an unexpected power loss or crash.
+func (s *Store) RecoverUnclosedSessions() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`
+		UPDATE activity_sessions
+		SET is_closed = 1,
+		    duration_seconds = CASE
+		        WHEN duration_seconds <= 0 THEN MAX(1, CAST((julianday(end_time) - julianday(start_time)) * 86400 AS INTEGER))
+		        ELSE duration_seconds
+		    END
+		WHERE is_closed = 0
+	`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		_, _ = s.db.Exec(
+			`INSERT INTO tamper_events (timestamp, event_type, severity, details) VALUES (?, 'UNEXPECTED_SHUTDOWN', 'warning', ?)`,
+			FormatTime(time.Now()),
+			fmt.Sprintf("Recovered %d unclosed activity session(s) after unexpected shutdown or power loss", n),
+		)
+	}
+	return n, nil
+}
+
+func (s *Store) StartSession(sess ActivitySession) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if sess.Domain == "" && sess.URL != "" {
+		sess.Domain = ExtractDomain(sess.URL)
+	}
+	if sess.EndTime == "" {
+		sess.EndTime = sess.StartTime
+	}
+	res, err := s.db.Exec(`
+		INSERT INTO activity_sessions (
+			start_time, end_time, duration_seconds, process_name, executable_path,
+			window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.StartTime, sess.EndTime, sess.DurationSeconds, sess.ProcessName, sess.ExecutablePath,
+		sess.WindowTitle, sess.URL, sess.Domain, boolToInt(sess.IsIdle), boolToInt(sess.IsIncognito),
+		sess.TrackingSource, sess.MonitorID, boolToInt(sess.IsClosed),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) UpdateSession(id int64, endTime string, durationSeconds int64, isClosed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if durationSeconds < 0 {
+		durationSeconds = 0
+	}
+	_, err := s.db.Exec(`
+		UPDATE activity_sessions
+		SET end_time = ?, duration_seconds = ?, is_closed = ?
+		WHERE id = ?`,
+		endTime, durationSeconds, boolToInt(isClosed), id,
+	)
+	return err
+}
+
+func (s *Store) InsertBrowserEvent(ev BrowserEvent) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ev.Timestamp == "" {
+		ev.Timestamp = FormatTime(time.Now())
+	}
+	if ev.Domain == "" && ev.URL != "" {
+		ev.Domain = ExtractDomain(ev.URL)
+	}
+	if ev.Source == "" {
+		ev.Source = "uia_native"
+	}
+	res, err := s.db.Exec(`
+		INSERT INTO browser_events (
+			timestamp, browser, event_type, url, domain, page_title, is_incognito, source
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.Timestamp, ev.Browser, ev.EventType, ev.URL, ev.Domain, ev.PageTitle,
+		boolToInt(ev.IsIncognito), ev.Source,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) LogTamperEvent(eventType, severity, details string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if severity == "" {
+		severity = "warning"
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO tamper_events (timestamp, event_type, severity, details) VALUES (?, ?, ?, ?)`,
+		FormatTime(time.Now()), eventType, severity, details,
+	)
+	return err
+}
+
+func (s *Store) SetMeta(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, FormatTime(time.Now()),
+	)
+	return err
+}
+
+func (s *Store) GetMeta(key string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return val, err
+}
+
+// PurgeOldRecords deletes records older than retentionDays (default 30) and runs VACUUM only when free space warrants it.
+func (s *Store) PurgeOldRecords(ctx context.Context, retentionDays int) (PurgeResult, error) {
+	if retentionDays <= 0 {
+		retentionDays = 30
+	}
+	modifier := fmt.Sprintf("-%d days", retentionDays)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res := PurgeResult{RanAt: FormatTime(time.Now())}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	r1, err := tx.ExecContext(ctx, `DELETE FROM activity_sessions WHERE start_time < datetime('now', ?)`, modifier)
+	if err != nil {
+		return res, fmt.Errorf("purge activity_sessions: %w", err)
+	}
+	res.DeletedSessions, _ = r1.RowsAffected()
+
+	r2, err := tx.ExecContext(ctx, `DELETE FROM browser_events WHERE timestamp < datetime('now', ?)`, modifier)
+	if err != nil {
+		return res, fmt.Errorf("purge browser_events: %w", err)
+	}
+	res.DeletedBrowser, _ = r2.RowsAffected()
+
+	r3, err := tx.ExecContext(ctx, `DELETE FROM tamper_events WHERE timestamp < datetime('now', ?)`, modifier)
+	if err != nil {
+		return res, fmt.Errorf("purge tamper_events: %w", err)
+	}
+	res.DeletedTamper, _ = r3.RowsAffected()
+
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO app_meta (key, value, updated_at) VALUES ('last_purge_at', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		res.RanAt, res.RanAt,
+	)
+
+	var pageCount, freelistCount, pageSize int64
+	_ = s.db.QueryRowContext(ctx, `PRAGMA page_count;`).Scan(&pageCount)
+	_ = s.db.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelistCount)
+	_ = s.db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize)
+
+	freeBytes := freelistCount * pageSize
+	freeRatio := 0.0
+	if pageCount > 0 {
+		freeRatio = float64(freelistCount) / float64(pageCount)
+	}
+
+	if freelistCount > 0 && (freeRatio >= 0.20 || freeBytes >= 5*1024*1024) {
+		if _, err := s.db.ExecContext(ctx, `VACUUM;`); err == nil {
+			res.Vacuumed = true
+			_, _ = s.db.ExecContext(ctx, `
+				INSERT INTO app_meta (key, value, updated_at) VALUES ('last_vacuum_at', ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				res.RanAt, res.RanAt,
+			)
+		}
+	}
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	return res, nil
+}
+
+func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
+	if days <= 0 || days > 30 {
+		days = 30
+	}
+	modifier := fmt.Sprintf("-%d days", days)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`
+		SELECT
+			substr(start_time, 1, 10) AS day,
+			COALESCE(SUM(CASE WHEN is_idle = 0 THEN duration_seconds ELSE 0 END), 0) AS active_sec,
+			COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0) AS idle_sec,
+			COUNT(*) AS sess_cnt
+		FROM activity_sessions
+		WHERE start_time >= datetime('now', ?)
+		GROUP BY day
+		ORDER BY day DESC`, modifier)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byDay := make(map[string]*DailySummary)
+	var order []string
+	for rows.Next() {
+		var d DailySummary
+		if err := rows.Scan(&d.Date, &d.ActiveSeconds, &d.IdleSeconds, &d.SessionCount); err != nil {
+			return nil, err
+		}
+		cp := d
+		byDay[d.Date] = &cp
+		order = append(order, d.Date)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, day := range order {
+		var topProc string
+		_ = s.db.QueryRow(`
+			SELECT process_name
+			FROM activity_sessions
+			WHERE substr(start_time, 1, 10) = ? AND is_idle = 0
+			GROUP BY process_name
+			ORDER BY SUM(duration_seconds) DESC
+			LIMIT 1`, day).Scan(&topProc)
+		byDay[day].TopProcess = topProc
+
+		_ = s.db.QueryRow(`
+			SELECT COUNT(*) FROM browser_events WHERE substr(timestamp, 1, 10) = ?`, day).Scan(&byDay[day].BrowserEvents)
+
+		_ = s.db.QueryRow(`
+			SELECT COUNT(*) FROM tamper_events WHERE substr(timestamp, 1, 10) = ?`, day).Scan(&byDay[day].TamperEventCnt)
+	}
+
+	out := make([]DailySummary, 0, len(order))
+	for _, day := range order {
+		out = append(out, *byDay[day])
+	}
+	return out, nil
+}
+
+func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSummary, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`
+		SELECT
+			process_name,
+			COALESCE(SUM(duration_seconds), 0) AS total_sec,
+			COUNT(*) AS sess_cnt,
+			MAX(window_title) AS sample_title
+		FROM activity_sessions
+		WHERE is_idle = 0 AND start_time >= ? AND start_time <= ?
+		GROUP BY process_name
+		ORDER BY total_sec DESC
+		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []AppUsageSummary
+	var grandTotal int64
+	for rows.Next() {
+		var a AppUsageSummary
+		if err := rows.Scan(&a.ProcessName, &a.TotalSeconds, &a.SessionCount, &a.LastWindowTitle); err != nil {
+			return nil, err
+		}
+		grandTotal += a.TotalSeconds
+		list = append(list, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if grandTotal > 0 {
+		for i := range list {
+			list[i].Percentage = float64(list[i].TotalSeconds) * 100.0 / float64(grandTotal)
+		}
+	}
+	return list, nil
+}
+
+func (s *Store) GetDomainUsageTotals(from, to time.Time, limit int) ([]DomainUsageSummary, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`
+		SELECT
+			domain,
+			COALESCE(SUM(duration_seconds), 0) AS total_sec,
+			COUNT(*) AS visit_cnt
+		FROM activity_sessions
+		WHERE is_idle = 0 AND domain != '' AND start_time >= ? AND start_time <= ?
+		GROUP BY domain
+		ORDER BY total_sec DESC
+		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []DomainUsageSummary
+	for rows.Next() {
+		var d DomainUsageSummary
+		if err := rows.Scan(&d.Domain, &d.TotalSeconds, &d.VisitCount); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetBrowserHistory(from, to time.Time, search, browser string, limit, offset int) ([]BrowserEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	query := `
+		SELECT id, timestamp, browser, event_type, url, domain, page_title, is_incognito, source
+		FROM browser_events
+		WHERE timestamp >= ? AND timestamp <= ?`
+	args := []any{FormatTime(from), FormatTime(to)}
+
+	if browser != "" {
+		query += ` AND lower(browser) = lower(?)`
+		args = append(args, browser)
+	}
+	if search != "" {
+		like := "%" + search + "%"
+		query += ` AND (url LIKE ? OR page_title LIKE ? OR domain LIKE ?)`
+		args = append(args, like, like, like)
+	}
+	query += ` ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []BrowserEvent
+	for rows.Next() {
+		var ev BrowserEvent
+		var inc int
+		if err := rows.Scan(
+			&ev.ID, &ev.Timestamp, &ev.Browser, &ev.EventType, &ev.URL, &ev.Domain, &ev.PageTitle,
+			&inc, &ev.Source,
+		); err != nil {
+			return nil, err
+		}
+		ev.IsIncognito = inc != 0
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySession, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 500
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`
+		SELECT id, start_time, end_time, duration_seconds, process_name, executable_path,
+		       window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
+		FROM activity_sessions
+		WHERE start_time >= ? AND start_time <= ?
+		ORDER BY start_time DESC, id DESC
+		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ActivitySession
+	for rows.Next() {
+		var a ActivitySession
+		var idle, inc, closed int
+		if err := rows.Scan(
+			&a.ID, &a.StartTime, &a.EndTime, &a.DurationSeconds, &a.ProcessName, &a.ExecutablePath,
+			&a.WindowTitle, &a.URL, &a.Domain, &idle, &inc, &a.TrackingSource, &a.MonitorID, &closed,
+		); err != nil {
+			return nil, err
+		}
+		a.IsIdle = idle != 0
+		a.IsIncognito = inc != 0
+		a.IsClosed = closed != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetTamperEvents(limit int) ([]TamperEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`
+		SELECT id, timestamp, event_type, severity, details
+		FROM tamper_events
+		ORDER BY timestamp DESC, id DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TamperEvent
+	for rows.Next() {
+		var e TamperEvent
+		if err := rows.Scan(&e.ID, &e.Timestamp, &e.EventType, &e.Severity, &e.Details); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetStats() (DBStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st := DBStats{DBPath: s.dbPath}
+	if fi, err := os.Stat(s.dbPath); err == nil {
+		st.DBSizeBytes = fi.Size()
+	}
+	if fi, err := os.Stat(s.dbPath + "-wal"); err == nil {
+		st.WALSizeBytes = fi.Size()
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM activity_sessions`).Scan(&st.SessionCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM browser_events`).Scan(&st.BrowserCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM tamper_events`).Scan(&st.TamperCount)
+	_ = s.db.QueryRow(`SELECT COALESCE(MIN(start_time), '') FROM activity_sessions`).Scan(&st.OldestRecord)
+	_ = s.db.QueryRow(`SELECT COALESCE(value, '') FROM app_meta WHERE key = 'last_purge_at'`).Scan(&st.LastPurgeAt)
+	return st, nil
+}
+
+func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+
+	switch kind {
+	case "activity", "sessions", "":
+		sessions, err := s.GetActivitySessions(from, to, 100000)
+		if err != nil {
+			return err
+		}
+		if err := cw.Write([]string{
+			"id", "start_time", "end_time", "duration_seconds", "process_name",
+			"executable_path", "window_title", "url", "domain", "is_idle",
+			"is_incognito", "tracking_source", "monitor_id",
+		}); err != nil {
+			return err
+		}
+		for _, a := range sessions {
+			if err := cw.Write([]string{
+				strconv.FormatInt(a.ID, 10), a.StartTime, a.EndTime, strconv.FormatInt(a.DurationSeconds, 10),
+				a.ProcessName, a.ExecutablePath, a.WindowTitle, a.URL, a.Domain,
+				strconv.FormatBool(a.IsIdle), strconv.FormatBool(a.IsIncognito), a.TrackingSource, a.MonitorID,
+			}); err != nil {
+				return err
+			}
+		}
+	case "browser":
+		events, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		if err != nil {
+			return err
+		}
+		if err := cw.Write([]string{
+			"id", "timestamp", "browser", "event_type", "url", "domain",
+			"page_title", "is_incognito", "source",
+		}); err != nil {
+			return err
+		}
+		for _, ev := range events {
+			if err := cw.Write([]string{
+				strconv.FormatInt(ev.ID, 10), ev.Timestamp, ev.Browser, ev.EventType, ev.URL, ev.Domain,
+				ev.PageTitle, strconv.FormatBool(ev.IsIncognito), ev.Source,
+			}); err != nil {
+				return err
+			}
+		}
+	case "tamper":
+		events, err := s.GetTamperEvents(10000)
+		if err != nil {
+			return err
+		}
+		if err := cw.Write([]string{"id", "timestamp", "event_type", "severity", "details"}); err != nil {
+			return err
+		}
+		for _, ev := range events {
+			if err := cw.Write([]string{
+				strconv.FormatInt(ev.ID, 10), ev.Timestamp, ev.EventType, ev.Severity, ev.Details,
+			}); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("unknown export kind %q (use activity, browser, or tamper)", kind)
+	}
+	return cw.Error()
+}
+
+func (s *Store) ExportJSON(w io.Writer, kind string, from, to time.Time) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	switch kind {
+	case "activity", "sessions":
+		data, err := s.GetActivitySessions(from, to, 100000)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(data)
+	case "browser":
+		data, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(data)
+	case "tamper":
+		data, err := s.GetTamperEvents(10000)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(data)
+	case "all", "":
+		sessions, err := s.GetActivitySessions(from, to, 100000)
+		if err != nil {
+			return err
+		}
+		browser, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		if err != nil {
+			return err
+		}
+		tamper, err := s.GetTamperEvents(10000)
+		if err != nil {
+			return err
+		}
+		daily, err := s.GetDailySummaries(30)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(map[string]any{
+			"exported_at":       FormatTime(time.Now()),
+			"from":              FormatTime(from),
+			"to":                FormatTime(to),
+			"daily_summaries":   daily,
+			"activity_sessions": sessions,
+			"browser_events":    browser,
+			"tamper_events":     tamper,
+		})
+	default:
+		return fmt.Errorf("unknown export kind %q", kind)
+	}
+}
