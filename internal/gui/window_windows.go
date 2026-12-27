@@ -3,9 +3,10 @@
 package gui
 
 import (
-	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,8 +19,8 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
-	shell32  = windows.NewLazySystemDLL("shell32.dll")
-	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
+	comctl32 = windows.NewLazySystemDLL("comctl32.dll")
+	uxtheme  = windows.NewLazySystemDLL("uxtheme.dll")
 
 	procSetProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
 	procGetDpiForWindow      = user32.NewProc("GetDpiForWindow")
@@ -41,10 +42,8 @@ var (
 	procGetSystemMetrics     = user32.NewProc("GetSystemMetrics")
 	procLoadCursorW          = user32.NewProc("LoadCursorW")
 	procSetCursor            = user32.NewProc("SetCursor")
-	procSetFocus             = user32.NewProc("SetFocus")
 	procGetWindowTextLengthW = user32.NewProc("GetWindowTextLengthW")
 	procGetWindowTextW       = user32.NewProc("GetWindowTextW")
-	procSetWindowTextW       = user32.NewProc("SetWindowTextW")
 	procSetTimer             = user32.NewProc("SetTimer")
 	procKillTimer            = user32.NewProc("KillTimer")
 	procDrawTextW            = user32.NewProc("DrawTextW")
@@ -53,8 +52,9 @@ var (
 	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
 	procMoveWindow           = user32.NewProc("MoveWindow")
 	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
-	procShellExecuteW        = shell32.NewProc("ShellExecuteW")
-	procDwmSetWindowAttr     = dwmapi.NewProc("DwmSetWindowAttribute")
+
+	procInitCommonControlsEx = comctl32.NewProc("InitCommonControlsEx")
+	procSetWindowTheme       = uxtheme.NewProc("SetWindowTheme")
 
 	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
@@ -65,6 +65,9 @@ var (
 	procCreateSolidBrush       = gdi32.NewProc("CreateSolidBrush")
 	procCreatePen              = gdi32.NewProc("CreatePen")
 	procRoundRect              = gdi32.NewProc("RoundRect")
+	procRectangle              = gdi32.NewProc("Rectangle")
+	procMoveToEx               = gdi32.NewProc("MoveToEx")
+	procLineTo                 = gdi32.NewProc("LineTo")
 	procSetBkMode              = gdi32.NewProc("SetBkMode")
 	procSetBkColor             = gdi32.NewProc("SetBkColor")
 	procSetTextColor           = gdi32.NewProc("SetTextColor")
@@ -72,34 +75,54 @@ var (
 )
 
 const (
-	wsOverlapped  = 0x00000000
-	wsCaption     = 0x00C00000
-	wsSysMenu     = 0x00080000
-	wsMinimizeBox = 0x00020000
-	wsChild       = 0x40000000
-	wsVisible     = 0x10000000
-	wsTabStop     = 0x00010000
-	wsClipChild   = 0x02000000
+	wsOverlappedWindow = 0x00CF0000
+	wsChild            = 0x40000000
+	wsVisible          = 0x10000000
+	wsTabStop          = 0x00010000
+	wsClipChildren     = 0x02000000
 
-	esPassword    = 0x0020
 	esAutoHScroll = 0x0080
+	enChange      = 0x0300
+	emSetCueBanner = 0x1501
 
-	wmDestroy      = 0x0002
-	wmPaint        = 0x000F
-	wmEraseBkgnd   = 0x0014
-	wmSetCursor    = 0x0020
-	wmSetFont      = 0x0030
-	wmKeyDown      = 0x0100
-	wmTimer        = 0x0113
-	wmCtlColorEdit = 0x0133
-	wmMouseMove    = 0x0200
-	wmLButtonUp    = 0x0202
-	wmAppRefresh   = 0x8001
+	lvsReport        = 0x0001
+	lvsSingleSel     = 0x0004
+	lvsShowSelAlways = 0x0008
 
-	vkReturn = 0x0D
+	lvsExFullRowSelect = 0x00000020
+	lvsExDoubleBuffer  = 0x00010000
+
+	lvmDeleteAllItems           = 0x1009
+	lvmDeleteColumn             = 0x101C
+	lvmSetExtendedListViewStyle = 0x1036
+	lvmInsertItemW              = 0x104D
+	lvmInsertColumnW            = 0x1061
+	lvmSetItemTextW             = 0x1074
+
+	lvcfFmt     = 0x0001
+	lvcfWidth   = 0x0002
+	lvcfText    = 0x0004
+	lvcfSubItem = 0x0008
+	lvfmtLeft   = 0x0000
+	lvfmtRight  = 0x0001
+	lvifText    = 0x0001
+
+	wmDestroy       = 0x0002
+	wmSize          = 0x0005
+	wmSetRedraw     = 0x000B
+	wmPaint         = 0x000F
+	wmEraseBkgnd    = 0x0014
+	wmSetCursor     = 0x0020
+	wmGetMinMaxInfo = 0x0024
+	wmSetFont       = 0x0030
+	wmCommand       = 0x0111
+	wmTimer         = 0x0113
+	wmCtlColorEdit  = 0x0133
+	wmMouseMove     = 0x0200
+	wmLButtonUp     = 0x0202
+	wmAppRefresh    = 0x8001
 
 	swShow    = 5
-	swHide    = 0
 	swRestore = 9
 
 	smCXScreen = 0
@@ -108,9 +131,13 @@ const (
 	idcArrow = 32512
 	idcHand  = 32649
 
-	transparentBk = 1
-	srcCopy       = 0x00CC0020
-	psSolid       = 0
+	transparentBk    = 1
+	srcCopy          = 0x00CC0020
+	psSolid          = 0
+	cleartypeQuality = 5
+	fwNormal         = 400
+	fwSemiBold       = 600
+	fwBold           = 700
 
 	dtLeft        = 0x00000000
 	dtCenter      = 0x00000001
@@ -119,35 +146,37 @@ const (
 	dtSingleLine  = 0x00000020
 	dtEndEllipsis = 0x00008000
 
-	cleartypeQuality = 5
-	fwNormal         = 400
-	fwSemiBold       = 600
-	fwBold           = 700
+	timerIDAutoRefresh = 1
+	timerIDSearch      = 2
 
-	timerIDAuto = 1
+	idSearchEdit = 201
+	idListView   = 202
 )
 
 func rgb(r, g, b byte) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
 }
 
+// Windows File Explorer light-theme color palette.
 var (
-	colBg          = rgb(15, 23, 42)   // #0f172a
-	colSurface     = rgb(30, 41, 59)   // #1e293b
-	colSurfaceHov  = rgb(43, 57, 79)   // #2b394f
-	colBorder      = rgb(51, 65, 85)   // #334155
-	colText        = rgb(241, 245, 249) // #f1f5f9
-	colMuted       = rgb(148, 163, 184) // #94a3b8
-	colAccent      = rgb(56, 189, 248) // #38bdf8
-	colAccentHover = rgb(100, 206, 250)
-	colAccentDark  = rgb(11, 17, 32)   // #0b1120
-	colOk          = rgb(34, 197, 94)  // #22c55e
-	colOkBg        = rgb(20, 62, 42)
-	colWarn        = rgb(245, 158, 11) // #f59e0b
-	colWarnBg      = rgb(69, 47, 17)
-	colDanger      = rgb(239, 68, 68)  // #ef4444
-	colDangerBg    = rgb(69, 26, 30)
-	colBarBg       = rgb(15, 23, 42)
+	colWhite      = rgb(255, 255, 255) // #FFFFFF details & address bar
+	colChromeBg   = rgb(243, 243, 243) // #F3F3F3 command bar, nav pane, status bar
+	colSummaryBg  = rgb(250, 250, 250) // #FAFAFA overview strip
+	colBorder     = rgb(225, 225, 225) // #E1E1E1 subtle dividers
+	colInputBord  = rgb(204, 204, 204) // #CCCCCC address/search border
+	colText       = rgb(26, 26, 26)    // #1A1A1A primary text
+	colMuted      = rgb(96, 96, 96)    // #606060 secondary text
+	colSelFill    = rgb(204, 232, 255) // #CCE8FF explorer selected item
+	colHoverFill  = rgb(229, 243, 255) // #E5F3FF explorer hover item
+	colAccentBlue = rgb(0, 120, 212)   // #0078D4 Windows blue accent
+	colFolderGold = rgb(232, 185, 58)  // classic Windows Explorer folder gold
+	colFolderEdge = rgb(204, 152, 28)
+	colGreen      = rgb(16, 124, 16)   // Fluent green
+	colGreenBg    = rgb(223, 246, 221)
+	colAmber      = rgb(157, 93, 0)
+	colAmberBg    = rgb(255, 244, 206)
+	colRed        = rgb(196, 43, 28)
+	colRedBg      = rgb(253, 231, 233)
 )
 
 type wndClassExW struct {
@@ -173,6 +202,14 @@ type winPoint struct {
 	X, Y int32
 }
 
+type minMaxInfo struct {
+	PtReserved     winPoint
+	PtMaxSize      winPoint
+	PtMaxPosition  winPoint
+	PtMinTrackSize winPoint
+	PtMaxTrackSize winPoint
+}
+
 type winMsg struct {
 	HWnd    uintptr
 	Message uint32
@@ -191,59 +228,117 @@ type paintStruct struct {
 	RgbReserved [32]byte
 }
 
-type uiButton struct {
-	id      string
-	label   string
-	rect    winRect
-	bg      uintptr
-	hoverBg uintptr
-	fg      uintptr
-	border  uintptr
+type initCommonControlsEx struct {
+	DwSize uint32
+	DwICC  uint32
 }
 
-type appWindow struct {
-	client *Client
-	hwnd   uintptr
-	pwEdit uintptr
-	dpi    int32
+type lvColumnW struct {
+	Mask       uint32
+	Fmt        int32
+	CX         int32
+	PszText    *uint16
+	CchTextMax int32
+	ISubItem   int32
+	IImage     int32
+	IOrder     int32
+	CXMin      int32
+	CXDefault  int32
+	CXIdeal    int32
+}
 
-	fontTitle uintptr
-	fontSub   uintptr
-	fontKPI   uintptr
-	fontLabel uintptr
-	fontBody  uintptr
-	fontBold  uintptr
-	fontSmall uintptr
-	editBrush uintptr
+type lvItemW struct {
+	Mask       uint32
+	IItem      int32
+	ISubItem   int32
+	State      uint32
+	StateMask  uint32
+	PszText    *uint16
+	CchTextMax int32
+	IImage     int32
+	LParam     uintptr
+	IIndent    int32
+	IGroupID   int32
+	CColumns   uint32
+	PuColumns  *uint32
+	PiColFmt   *int32
+	IGroup     int32
+}
+
+type uiHitBox struct {
+	id   string
+	rect winRect
+}
+
+type navEntry struct {
+	id    string
+	label string
+}
+
+var navEntries = []navEntry{
+	{id: "overview", label: "Overview"},
+	{id: "apps", label: "App Usage"},
+	{id: "domains", label: "Web Domains"},
+	{id: "browser", label: "Browser History"},
+	{id: "sessions", label: "Sessions"},
+	{id: "audit", label: "Audit Log"},
+}
+
+type colSpec struct {
+	title string
+	width int32
+	right bool
+}
+
+type explorerWindow struct {
+	client     *Client
+	hwnd       uintptr
+	searchEdit uintptr
+	listView   uintptr
+	dpi        int32
+
+	fontUI       uintptr
+	fontUIBold   uintptr
+	fontSmall    uintptr
+	fontHeader   uintptr
+	fontKPI      uintptr
+	whiteBrush   uintptr
 
 	curArrow uintptr
 	curHand  uintptr
 
 	mu           sync.Mutex
-	unlocked     bool
-	daemonOnline bool
-	busy         bool
-	errMsg       string
-	infoMsg      string
-	snap         *DashboardSnapshot
+	activeNav    string
+	rangeDays    int
+	searchText   string
+	snap         *ExplorerSnapshot
+	statusNotice string
+	itemCount    int
 
-	buttons []uiButton
-	hoverID string
+	currentColCount int
+	renderedNav     string
+	hitBoxes        []uiHitBox
+	hoverID         string
 }
 
-var activeApp *appWindow
+var activeWin *explorerWindow
 
-const guiClassName = "ScreenLogMinimalGUI"
+const explorerClassName = "ScreenLogExplorerGUI"
 
-// Run opens the minimal native Windows GUI for ScreenLog.
+// Run opens the local-only Windows File Explorer-style ScreenLog desktop GUI (no password required).
 func Run(bindAddr string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	procSetProcessDPIAware.Call()
 
-	classPtr, _ := windows.UTF16PtrFromString(guiClassName)
-	// Single-instance check: focus existing ScreenLog window if already open.
+	icc := initCommonControlsEx{
+		DwSize: uint32(unsafe.Sizeof(initCommonControlsEx{})),
+		DwICC:  0x00000001, // ICC_LISTVIEW_CLASSES
+	}
+	procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
+
+	classPtr, _ := windows.UTF16PtrFromString(explorerClassName)
 	if existing, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0); existing != 0 {
 		procShowWindow.Call(existing, swRestore)
 		procSetForegroundWindow.Call(existing)
@@ -254,18 +349,20 @@ func Run(bindAddr string) error {
 	curArrow, _, _ := procLoadCursorW.Call(0, idcArrow)
 	curHand, _, _ := procLoadCursorW.Call(0, idcHand)
 
-	app := &appWindow{
-		client:   NewClient(bindAddr),
-		dpi:      96,
-		curArrow: curArrow,
-		curHand:  curHand,
+	app := &explorerWindow{
+		client:    NewClient(bindAddr),
+		dpi:       96,
+		curArrow:  curArrow,
+		curHand:   curHand,
+		activeNav: "overview",
+		rangeDays: 7,
 	}
-	activeApp = app
+	activeWin = app
 
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		style:         0x0003, // CS_HREDRAW | CS_VREDRAW
-		lpfnWndProc:   syscall.NewCallback(wndProc),
+		style:         0x0003,
+		lpfnWndProc:   syscall.NewCallback(explorerWndProc),
 		hInstance:     hInst,
 		hCursor:       curArrow,
 		lpszClassName: classPtr,
@@ -275,27 +372,24 @@ func Run(bindAddr string) error {
 	}
 
 	titlePtr, _ := windows.UTF16PtrFromString("ScreenLog")
-	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChild)
-
-	// Start with 96 DPI size, then adjust if monitor DPI differs.
-	w := int32(536)
-	h := int32(635)
+	w := int32(1040)
+	h := int32(650)
 	screenW, _, _ := procGetSystemMetrics.Call(smCXScreen)
 	screenH, _, _ := procGetSystemMetrics.Call(smCYScreen)
 	x := (int32(screenW) - w) / 2
 	y := (int32(screenH) - h) / 2
-	if x < 0 {
-		x = 40
+	if x < 20 {
+		x = 20
 	}
-	if y < 0 {
-		y = 40
+	if y < 20 {
+		y = 20
 	}
 
 	hwnd, _, err := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(classPtr)),
 		uintptr(unsafe.Pointer(titlePtr)),
-		style,
+		wsOverlappedWindow|wsClipChildren,
 		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
 		0, 0, hInst, 0,
 	)
@@ -304,55 +398,37 @@ func Run(bindAddr string) error {
 	}
 	app.hwnd = hwnd
 
-	// Enable Windows 10/11 dark title bar (best-effort).
-	darkVal := int32(1)
-	procDwmSetWindowAttr.Call(hwnd, 20, uintptr(unsafe.Pointer(&darkVal)), 4)
-	procDwmSetWindowAttr.Call(hwnd, 19, uintptr(unsafe.Pointer(&darkVal)), 4)
-
-	// Query window DPI and resize cleanly if > 96 DPI.
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 {
 			app.dpi = int32(d)
-			sw := app.s(536)
-			sh := app.s(635)
+			sw := app.s(1040)
+			sh := app.s(650)
 			sx := (int32(screenW) - sw) / 2
 			sy := (int32(screenH) - sh) / 2
-			if sx < 0 {
+			if sx < 20 {
 				sx = 20
 			}
-			if sy < 0 {
+			if sy < 20 {
 				sy = 20
 			}
 			procMoveWindow.Call(hwnd, uintptr(sx), uintptr(sy), uintptr(sw), uintptr(sh), 0)
 		}
 	}
 
-	app.initResources(hInst)
-	app.layoutPasswordBox()
+	app.initControls(hInst)
+	app.layoutChildren()
 
 	procShowWindow.Call(hwnd, swShow)
 	procUpdateWindow.Call(hwnd)
-	procSetFocus.Call(app.pwEdit)
 
-	// Auto-refresh timer every 5 seconds.
-	procSetTimer.Call(hwnd, timerIDAuto, 5000, 0)
-	app.checkHealthAsync()
+	procSetTimer.Call(hwnd, timerIDAutoRefresh, 5000, 0)
+	app.refreshAsync()
 
 	var msg winMsg
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
-		}
-		// Submit Master Password on Enter key while locked.
-		if msg.Message == wmKeyDown && msg.WParam == vkReturn {
-			app.mu.Lock()
-			locked := !app.unlocked
-			app.mu.Unlock()
-			if locked {
-				app.triggerUnlock()
-				continue
-			}
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
@@ -361,11 +437,11 @@ func Run(bindAddr string) error {
 	return nil
 }
 
-func (a *appWindow) s(px int32) int32 {
+func (a *explorerWindow) s(px int32) int32 {
 	return (px * a.dpi) / 96
 }
 
-func (a *appWindow) makeFont(pt int32, weight int32) uintptr {
+func (a *explorerWindow) makeFont(pt int32, weight int32) uintptr {
 	face, _ := windows.UTF16PtrFromString("Segoe UI")
 	height := -((pt * a.dpi) / 72)
 	f, _, _ := procCreateFontW.Call(
@@ -376,36 +452,57 @@ func (a *appWindow) makeFont(pt int32, weight int32) uintptr {
 	return f
 }
 
-func (a *appWindow) initResources(hInst uintptr) {
-	a.fontTitle = a.makeFont(16, fwBold)
-	a.fontSub = a.makeFont(9, fwNormal)
-	a.fontKPI = a.makeFont(17, fwBold)
-	a.fontLabel = a.makeFont(8, fwSemiBold)
-	a.fontBody = a.makeFont(9, fwNormal)
-	a.fontBold = a.makeFont(9, fwSemiBold)
+func (a *explorerWindow) initControls(hInst uintptr) {
+	a.fontUI = a.makeFont(9, fwNormal)
+	a.fontUIBold = a.makeFont(9, fwSemiBold)
 	a.fontSmall = a.makeFont(8, fwNormal)
-	a.editBrush, _, _ = procCreateSolidBrush.Call(colBg)
+	a.fontHeader = a.makeFont(10, fwSemiBold)
+	a.fontKPI = a.makeFont(13, fwBold)
+	a.whiteBrush, _, _ = procCreateSolidBrush.Call(colWhite)
 
-	editClass, _ := windows.UTF16PtrFromString("EDIT")
+	// Search EDIT box (top-right Explorer search bar)
+	editCls, _ := windows.UTF16PtrFromString("EDIT")
 	emptyStr, _ := windows.UTF16PtrFromString("")
-	a.pwEdit, _, _ = procCreateWindowExW.Call(
+	a.searchEdit, _, _ = procCreateWindowExW.Call(
 		0,
-		uintptr(unsafe.Pointer(editClass)),
+		uintptr(unsafe.Pointer(editCls)),
 		uintptr(unsafe.Pointer(emptyStr)),
-		wsChild|wsVisible|wsTabStop|esPassword|esAutoHScroll,
-		0, 0, 100, 24,
-		a.hwnd, 101, hInst, 0,
+		wsChild|wsVisible|wsTabStop|esAutoHScroll,
+		0, 0, 180, 22,
+		a.hwnd, idSearchEdit, hInst, 0,
 	)
-	if a.pwEdit != 0 {
-		procSendMessageW.Call(a.pwEdit, wmSetFont, a.fontBody, 1)
+	if a.searchEdit != 0 {
+		procSendMessageW.Call(a.searchEdit, wmSetFont, a.fontUI, 1)
+		cue, _ := windows.UTF16PtrFromString("Search current view...")
+		procSendMessageW.Call(a.searchEdit, emSetCueBanner, 1, uintptr(unsafe.Pointer(cue)))
+	}
+
+	// Native Windows Explorer Details ListView (SysListView32)
+	lvCls, _ := windows.UTF16PtrFromString("SysListView32")
+	a.listView, _, _ = procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(lvCls)),
+		uintptr(unsafe.Pointer(emptyStr)),
+		wsChild|wsVisible|wsTabStop|lvsReport|lvsSingleSel|lvsShowSelAlways,
+		0, 0, 400, 400,
+		a.hwnd, idListView, hInst, 0,
+	)
+	if a.listView != 0 {
+		procSendMessageW.Call(a.listView, wmSetFont, a.fontUI, 1)
+		procSendMessageW.Call(a.listView, lvmSetExtendedListViewStyle, 0, lvsExFullRowSelect|lvsExDoubleBuffer)
+		// Activate native Windows Explorer ListView theme (light-blue hover/select, crisp headers)
+		if procSetWindowTheme.Find() == nil {
+			themeName, _ := windows.UTF16PtrFromString("Explorer")
+			procSetWindowTheme.Call(a.listView, uintptr(unsafe.Pointer(themeName)), 0)
+		}
 	}
 }
 
-func (a *appWindow) cleanup() {
-	procKillTimer.Call(a.hwnd, timerIDAuto)
+func (a *explorerWindow) cleanup() {
+	procKillTimer.Call(a.hwnd, timerIDAutoRefresh)
+	procKillTimer.Call(a.hwnd, timerIDSearch)
 	for _, obj := range []uintptr{
-		a.fontTitle, a.fontSub, a.fontKPI, a.fontLabel,
-		a.fontBody, a.fontBold, a.fontSmall, a.editBrush,
+		a.fontUI, a.fontUIBold, a.fontSmall, a.fontHeader, a.fontKPI, a.whiteBrush,
 	} {
 		if obj != 0 {
 			procDeleteObject.Call(obj)
@@ -413,204 +510,409 @@ func (a *appWindow) cleanup() {
 	}
 }
 
-func (a *appWindow) layoutPasswordBox() {
-	if a.pwEdit == 0 {
-		return
-	}
+// Layout geometry constants (DPI-scaled via a.s).
+func (a *explorerWindow) cmdBarH() int32   { return a.s(40) }
+func (a *explorerWindow) addrBarH() int32  { return a.s(36) }
+func (a *explorerWindow) statusBarH() int32 { return a.s(26) }
+func (a *explorerWindow) navPaneW() int32  { return a.s(200) }
+func (a *explorerWindow) summaryH() int32  { return a.s(66) }
+func (a *explorerWindow) searchBoxW() int32 { return a.s(240) }
+
+func (a *explorerWindow) layoutChildren() {
 	var rc winRect
 	procGetClientRect.Call(a.hwnd, uintptr(unsafe.Pointer(&rc)))
-	cardW := a.s(360)
-	cardX := (rc.Right - cardW) / 2
-	cardY := a.s(145)
-	procMoveWindow.Call(
-		a.pwEdit,
-		uintptr(cardX+a.s(30)),
-		uintptr(cardY+a.s(110)),
-		uintptr(cardW-a.s(60)),
-		uintptr(a.s(22)),
-		1,
-	)
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	if w <= 0 || h <= 0 {
+		return
+	}
+
+	topY := a.cmdBarH()
+	addrH := a.addrBarH()
+	searchW := a.searchBoxW()
+	if a.searchEdit != 0 {
+		sx := w - searchW - a.s(12) + a.s(10)
+		sy := topY + a.s(8)
+		sw := searchW - a.s(20)
+		sh := addrH - a.s(16)
+		procMoveWindow.Call(a.searchEdit, uintptr(sx), uintptr(sy), uintptr(sw), uintptr(sh), 1)
+	}
+
+	a.mu.Lock()
+	nav := a.activeNav
+	a.mu.Unlock()
+
+	lvX := a.navPaneW() + 1
+	lvY := a.cmdBarH() + a.addrBarH() + 1
+	if nav == "overview" {
+		lvY += a.summaryH()
+	}
+	lvW := w - lvX
+	lvH := h - a.statusBarH() - lvY
+	if lvW < 50 {
+		lvW = 50
+	}
+	if lvH < 50 {
+		lvH = 50
+	}
+	if a.listView != 0 {
+		procMoveWindow.Call(a.listView, uintptr(lvX), uintptr(lvY), uintptr(lvW), uintptr(lvH), 1)
+	}
 }
 
-func (a *appWindow) getPasswordText() string {
-	if a.pwEdit == 0 {
+func (a *explorerWindow) readSearchBox() string {
+	if a.searchEdit == 0 {
 		return ""
 	}
-	n, _, _ := procGetWindowTextLengthW.Call(a.pwEdit)
-	if n == 0 || n > 512 {
+	n, _, _ := procGetWindowTextLengthW.Call(a.searchEdit)
+	if n == 0 || n > 256 {
 		return ""
 	}
 	buf := make([]uint16, n+1)
-	procGetWindowTextW.Call(a.pwEdit, uintptr(unsafe.Pointer(&buf[0])), n+1)
+	procGetWindowTextW.Call(a.searchEdit, uintptr(unsafe.Pointer(&buf[0])), n+1)
 	return syscall.UTF16ToString(buf)
 }
 
-func (a *appWindow) clearPasswordText() {
-	if a.pwEdit == 0 {
-		return
-	}
-	empty, _ := windows.UTF16PtrFromString("")
-	procSetWindowTextW.Call(a.pwEdit, uintptr(unsafe.Pointer(empty)))
-}
-
-func (a *appWindow) postRefresh() {
+func (a *explorerWindow) postRefresh() {
 	if a.hwnd != 0 {
 		procPostMessageW.Call(a.hwnd, wmAppRefresh, 0, 0)
 	}
 }
 
-func (a *appWindow) checkHealthAsync() {
+func (a *explorerWindow) refreshAsync() {
+	a.mu.Lock()
+	days := a.rangeDays
+	search := a.searchText
+	a.mu.Unlock()
+
 	go func() {
-		ok := a.client.Health()
+		snap, err := a.client.FetchAll(days, search)
 		a.mu.Lock()
-		a.daemonOnline = ok
+		if err != nil {
+			a.snap = &ExplorerSnapshot{Online: false}
+		} else {
+			a.snap = snap
+		}
 		a.mu.Unlock()
 		a.postRefresh()
 	}()
 }
 
-func (a *appWindow) triggerUnlock() {
+func (a *explorerWindow) exportCurrentViewAsync() {
 	a.mu.Lock()
-	if a.busy {
+	nav := a.activeNav
+	days := a.rangeDays
+	a.statusNotice = "Exporting CSV..."
+	a.mu.Unlock()
+	a.postRefresh()
+
+	kind := "activity"
+	switch nav {
+	case "browser", "domains":
+		kind = "browser"
+	case "audit":
+		kind = "tamper"
+	}
+
+	go func() {
+		path, err := a.client.ExportCSV(kind, days)
+		a.mu.Lock()
+		if err != nil {
+			a.statusNotice = "Export failed: " + err.Error()
+		} else {
+			a.statusNotice = "Saved to Downloads: " + filepath.Base(path)
+		}
+		a.mu.Unlock()
+		a.postRefresh()
+	}()
+}
+
+func (a *explorerWindow) columnsForNav(nav string) []colSpec {
+	switch nav {
+	case "overview":
+		return []colSpec{
+			{title: "Date (UTC)", width: a.s(110)},
+			{title: "Active Time", width: a.s(110), right: true},
+			{title: "Idle Time", width: a.s(100), right: true},
+			{title: "Top Application", width: a.s(220)},
+			{title: "Browser Tabs", width: a.s(100), right: true},
+			{title: "Audit Alerts", width: a.s(100), right: true},
+		}
+	case "apps":
+		return []colSpec{
+			{title: "Application", width: a.s(180)},
+			{title: "Active Time", width: a.s(110), right: true},
+			{title: "Share", width: a.s(75), right: true},
+			{title: "Sessions", width: a.s(80), right: true},
+			{title: "Recent Window Title", width: a.s(360)},
+		}
+	case "domains":
+		return []colSpec{
+			{title: "Domain", width: a.s(320)},
+			{title: "Active Time", width: a.s(130), right: true},
+			{title: "Sessions", width: a.s(100), right: true},
+		}
+	case "browser":
+		return []colSpec{
+			{title: "Time (UTC)", width: a.s(145)},
+			{title: "Browser", width: a.s(85)},
+			{title: "Page Title", width: a.s(260)},
+			{title: "URL", width: a.s(310)},
+			{title: "Mode", width: a.s(80)},
+		}
+	case "sessions":
+		return []colSpec{
+			{title: "Start (UTC)", width: a.s(145)},
+			{title: "Duration", width: a.s(90), right: true},
+			{title: "Process", width: a.s(150)},
+			{title: "Window / Tab Title", width: a.s(270)},
+			{title: "Domain", width: a.s(150)},
+		}
+	case "audit":
+		return []colSpec{
+			{title: "Time (UTC)", width: a.s(145)},
+			{title: "Severity", width: a.s(85)},
+			{title: "Event", width: a.s(190)},
+			{title: "Details", width: a.s(390)},
+		}
+	}
+	return nil
+}
+
+func (a *explorerWindow) setListColumns(cols []colSpec) {
+	for i := a.currentColCount - 1; i >= 0; i-- {
+		procSendMessageW.Call(a.listView, lvmDeleteColumn, uintptr(i), 0)
+	}
+	for i, c := range cols {
+		txt, _ := windows.UTF16PtrFromString(c.title)
+		fmtFlag := int32(lvfmtLeft)
+		if c.right {
+			fmtFlag = lvfmtRight
+		}
+		col := lvColumnW{
+			Mask:     lvcfFmt | lvcfWidth | lvcfText | lvcfSubItem,
+			Fmt:      fmtFlag,
+			CX:       c.width,
+			PszText:  txt,
+			ISubItem: int32(i),
+		}
+		procSendMessageW.Call(a.listView, lvmInsertColumnW, uintptr(i), uintptr(unsafe.Pointer(&col)))
+	}
+	a.currentColCount = len(cols)
+}
+
+func (a *explorerWindow) addListRow(rowIdx int, values []string) {
+	if len(values) == 0 {
+		return
+	}
+	first, _ := windows.UTF16PtrFromString(values[0])
+	it := lvItemW{
+		Mask:    lvifText,
+		IItem:   int32(rowIdx),
+		PszText: first,
+	}
+	procSendMessageW.Call(a.listView, lvmInsertItemW, 0, uintptr(unsafe.Pointer(&it)))
+
+	for col := 1; col < len(values); col++ {
+		sub, _ := windows.UTF16PtrFromString(values[col])
+		subItem := lvItemW{
+			ISubItem: int32(col),
+			PszText:  sub,
+		}
+		procSendMessageW.Call(a.listView, lvmSetItemTextW, uintptr(rowIdx), uintptr(unsafe.Pointer(&subItem)))
+	}
+}
+
+func matchesSearch(q string, fields ...string) bool {
+	if q == "" {
+		return true
+	}
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *explorerWindow) populateListView() {
+	if a.listView == 0 {
+		return
+	}
+
+	a.mu.Lock()
+	nav := a.activeNav
+	snap := a.snap
+	q := strings.ToLower(strings.TrimSpace(a.searchText))
+	a.mu.Unlock()
+
+	procSendMessageW.Call(a.listView, wmSetRedraw, 0, 0)
+	defer func() {
+		procSendMessageW.Call(a.listView, wmSetRedraw, 1, 0)
+		procInvalidateRect.Call(a.listView, 0, 1)
+	}()
+
+	if a.renderedNav != nav {
+		a.setListColumns(a.columnsForNav(nav))
+		a.renderedNav = nav
+	}
+	procSendMessageW.Call(a.listView, lvmDeleteAllItems, 0, 0)
+
+	if snap == nil || !snap.Online {
+		a.mu.Lock()
+		a.itemCount = 0
 		a.mu.Unlock()
 		return
 	}
-	a.busy = true
-	a.errMsg = ""
-	a.infoMsg = "Verifying..."
-	a.mu.Unlock()
-	a.postRefresh()
 
-	pw := a.getPasswordText()
-	go func() {
-		if strings.TrimSpace(pw) == "" {
-			a.mu.Lock()
-			a.busy = false
-			a.infoMsg = ""
-			a.errMsg = "Please enter your Master Password."
-			a.mu.Unlock()
-			a.postRefresh()
-			return
-		}
-		if err := a.client.Login(pw); err != nil {
-			a.mu.Lock()
-			a.busy = false
-			a.infoMsg = ""
-			a.errMsg = err.Error()
-			a.daemonOnline = a.client.Health()
-			a.mu.Unlock()
-			a.postRefresh()
-			return
-		}
-		snap, err := a.client.FetchDashboard()
-		a.mu.Lock()
-		a.busy = false
-		a.infoMsg = ""
-		if err != nil {
-			a.errMsg = err.Error()
-		} else {
-			a.unlocked = true
-			a.daemonOnline = true
-			a.snap = snap
-			a.errMsg = ""
-		}
-		a.mu.Unlock()
-		a.postRefresh()
-	}()
-}
-
-func (a *appWindow) fetchDashboardAsync() {
-	go func() {
-		snap, err := a.client.FetchDashboard()
-		a.mu.Lock()
-		if err != nil {
-			if errors.Is(err, ErrUnauthorized) {
-				a.unlocked = false
-				a.snap = nil
-				a.errMsg = "Session locked. Enter Master Password."
-			} else {
-				a.daemonOnline = false
-				a.errMsg = "Daemon offline"
+	row := 0
+	switch nav {
+	case "overview":
+		for _, d := range snap.Days {
+			if !matchesSearch(q, d.Date, d.TopProcess) {
+				continue
 			}
-		} else {
-			a.daemonOnline = true
-			a.snap = snap
-			a.errMsg = ""
+			topApp := d.TopProcess
+			if topApp == "" {
+				topApp = "-"
+			}
+			a.addListRow(row, []string{
+				d.Date,
+				FormatDuration(d.ActiveSeconds),
+				FormatDuration(d.IdleSeconds),
+				topApp,
+				strconv.FormatInt(d.BrowserEvents, 10),
+				strconv.FormatInt(d.TamperEventCnt, 10),
+			})
+			row++
 		}
-		a.mu.Unlock()
-		a.postRefresh()
-	}()
+	case "apps":
+		for _, item := range snap.Apps {
+			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle) {
+				continue
+			}
+			a.addListRow(row, []string{
+				item.ProcessName,
+				FormatDuration(item.TotalSeconds),
+				fmt.Sprintf("%.1f%%", item.Percentage),
+				strconv.FormatInt(item.SessionCount, 10),
+				item.LastWindowTitle,
+			})
+			row++
+		}
+	case "domains":
+		for _, item := range snap.Domains {
+			if !matchesSearch(q, item.Domain) {
+				continue
+			}
+			a.addListRow(row, []string{
+				item.Domain,
+				FormatDuration(item.TotalSeconds),
+				strconv.FormatInt(item.VisitCount, 10),
+			})
+			row++
+		}
+	case "browser":
+		for _, ev := range snap.Browser {
+			if !matchesSearch(q, ev.Browser, ev.PageTitle, ev.URL, ev.Domain) {
+				continue
+			}
+			mode := "Normal"
+			if ev.IsIncognito {
+				mode = "Private"
+			}
+			a.addListRow(row, []string{
+				ev.Timestamp,
+				ev.Browser,
+				ev.PageTitle,
+				ev.URL,
+				mode,
+			})
+			row++
+		}
+	case "sessions":
+		for _, sess := range snap.Sessions {
+			if !matchesSearch(q, sess.ProcessName, sess.WindowTitle, sess.Domain) {
+				continue
+			}
+			procName := sess.ProcessName
+			if sess.IsIdle {
+				procName = "(Idle)"
+			}
+			a.addListRow(row, []string{
+				sess.StartTime,
+				FormatDuration(sess.DurationSeconds),
+				procName,
+				sess.WindowTitle,
+				sess.Domain,
+			})
+			row++
+		}
+	case "audit":
+		for _, ev := range snap.Tamper {
+			if !matchesSearch(q, ev.Severity, ev.EventType, ev.Details) {
+				continue
+			}
+			a.addListRow(row, []string{
+				ev.Timestamp,
+				strings.ToUpper(ev.Severity),
+				ev.EventType,
+				ev.Details,
+			})
+			row++
+		}
+	}
+
+	a.mu.Lock()
+	a.itemCount = row
+	a.mu.Unlock()
 }
 
-func (a *appWindow) togglePauseAsync() {
+func (a *explorerWindow) handleClick(id string) {
+	switch {
+	case strings.HasPrefix(id, "nav:"):
+		target := strings.TrimPrefix(id, "nav:")
+		a.mu.Lock()
+		changed := a.activeNav != target
+		a.activeNav = target
+		a.statusNotice = ""
+		a.mu.Unlock()
+		if changed {
+			a.layoutChildren()
+			a.populateListView()
+			procInvalidateRect.Call(a.hwnd, 0, 0)
+		}
+	case id == "cmd:refresh":
+		a.mu.Lock()
+		a.statusNotice = ""
+		a.mu.Unlock()
+		a.refreshAsync()
+	case id == "cmd:days1":
+		a.setRangeDays(1)
+	case id == "cmd:days7":
+		a.setRangeDays(7)
+	case id == "cmd:days30":
+		a.setRangeDays(30)
+	case id == "cmd:export":
+		a.exportCurrentViewAsync()
+	}
+}
+
+func (a *explorerWindow) setRangeDays(d int) {
 	a.mu.Lock()
-	if a.busy || a.snap == nil {
+	if a.rangeDays == d {
 		a.mu.Unlock()
 		return
 	}
-	wantPause := !a.snap.Paused
-	a.busy = true
+	a.rangeDays = d
+	a.statusNotice = ""
 	a.mu.Unlock()
-	a.postRefresh()
-
-	go func() {
-		err := a.client.SetPaused(wantPause)
-		snap, sErr := a.client.FetchDashboard()
-		a.mu.Lock()
-		a.busy = false
-		if err != nil {
-			if errors.Is(err, ErrUnauthorized) {
-				a.unlocked = false
-				a.snap = nil
-			} else {
-				a.errMsg = err.Error()
-			}
-		} else if sErr == nil {
-			a.snap = snap
-			a.errMsg = ""
-		}
-		a.mu.Unlock()
-		a.postRefresh()
-	}()
+	procInvalidateRect.Call(a.hwnd, 0, 0)
+	a.refreshAsync()
 }
 
-func (a *appWindow) lockNow() {
-	go a.client.Logout()
-	a.mu.Lock()
-	a.unlocked = false
-	a.snap = nil
-	a.errMsg = ""
-	a.infoMsg = ""
-	a.mu.Unlock()
-	a.clearPasswordText()
-	procShowWindow.Call(a.pwEdit, swShow)
-	procSetFocus.Call(a.pwEdit)
-	a.postRefresh()
-}
-
-func (a *appWindow) openWebDashboard() {
-	verb, _ := windows.UTF16PtrFromString("open")
-	urlPtr, _ := windows.UTF16PtrFromString(a.client.BaseURL())
-	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(urlPtr)), 0, 0, swShow)
-}
-
-func (a *appWindow) handleButtonClick(id string) {
-	switch id {
-	case "unlock":
-		a.triggerUnlock()
-	case "web":
-		a.openWebDashboard()
-	case "lock":
-		a.lockNow()
-	case "refresh":
-		a.fetchDashboardAsync()
-	case "pause":
-		a.togglePauseAsync()
-	}
-}
-
-func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	app := activeApp
+func explorerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	app := activeWin
 	if app == nil {
 		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 		return r
@@ -620,36 +922,50 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmEraseBkgnd:
 		return 1
 
+	case wmGetMinMaxInfo:
+		mmi := (*minMaxInfo)(unsafe.Pointer(lParam))
+		mmi.PtMinTrackSize.X = app.s(760)
+		mmi.PtMinTrackSize.Y = app.s(460)
+		return 0
+
+	case wmSize:
+		app.layoutChildren()
+		procInvalidateRect.Call(hwnd, 0, 0)
+		return 0
+
 	case wmCtlColorEdit:
-		if lParam == app.pwEdit {
+		if lParam == app.searchEdit {
 			procSetTextColor.Call(wParam, colText)
-			procSetBkColor.Call(wParam, colBg)
-			return app.editBrush
+			procSetBkColor.Call(wParam, colWhite)
+			return app.whiteBrush
+		}
+
+	case wmCommand:
+		ctrlID := uint16(wParam & 0xFFFF)
+		notif := uint16((wParam >> 16) & 0xFFFF)
+		if ctrlID == idSearchEdit && notif == enChange {
+			q := app.readSearchBox()
+			app.mu.Lock()
+			app.searchText = q
+			app.mu.Unlock()
+			app.populateListView()
+			procInvalidateRect.Call(hwnd, 0, 0)
+			// Debounce server-side browser search
+			procSetTimer.Call(hwnd, timerIDSearch, 350, 0)
+			return 0
 		}
 
 	case wmAppRefresh:
-		app.mu.Lock()
-		unlocked := app.unlocked
-		app.mu.Unlock()
-		if unlocked {
-			app.clearPasswordText()
-			procShowWindow.Call(app.pwEdit, swHide)
-		} else {
-			procShowWindow.Call(app.pwEdit, swShow)
-		}
+		app.populateListView()
 		procInvalidateRect.Call(hwnd, 0, 0)
 		return 0
 
 	case wmTimer:
-		if wParam == timerIDAuto {
-			app.mu.Lock()
-			unlocked := app.unlocked
-			app.mu.Unlock()
-			if unlocked {
-				app.fetchDashboardAsync()
-			} else {
-				app.checkHealthAsync()
-			}
+		if wParam == timerIDAutoRefresh {
+			app.refreshAsync()
+		} else if wParam == timerIDSearch {
+			procKillTimer.Call(hwnd, timerIDSearch)
+			app.refreshAsync()
 		}
 		return 0
 
@@ -657,9 +973,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
 		hit := ""
-		for _, b := range app.buttons {
-			if x >= b.rect.Left && x <= b.rect.Right && y >= b.rect.Top && y <= b.rect.Bottom {
-				hit = b.id
+		for _, hb := range app.hitBoxes {
+			if x >= hb.rect.Left && x <= hb.rect.Right && y >= hb.rect.Top && y <= hb.rect.Bottom {
+				hit = hb.id
 				break
 			}
 		}
@@ -682,9 +998,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonUp:
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
-		for _, b := range app.buttons {
-			if x >= b.rect.Left && x <= b.rect.Right && y >= b.rect.Top && y <= b.rect.Bottom {
-				app.handleButtonClick(b.id)
+		for _, hb := range app.hitBoxes {
+			if x >= hb.rect.Left && x <= hb.rect.Right && y >= hb.rect.Top && y <= hb.rect.Bottom {
+				app.handleClick(hb.id)
 				break
 			}
 		}
@@ -704,53 +1020,86 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-func (a *appWindow) drawRoundBox(hdc uintptr, rc winRect, radius int32, fillCol, borderCol uintptr) {
+func (a *explorerWindow) fillBox(hdc uintptr, rc winRect, col uintptr) {
+	b, _, _ := procCreateSolidBrush.Call(col)
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), b)
+	procDeleteObject.Call(b)
+}
+
+func (a *explorerWindow) drawBorderBox(hdc uintptr, rc winRect, radius int32, fillCol, borderCol uintptr) {
 	brush, _, _ := procCreateSolidBrush.Call(fillCol)
 	pen, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
-	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
-	oldPen, _, _ := procSelectObject.Call(hdc, pen)
-	procRoundRect.Call(
-		hdc,
-		uintptr(rc.Left), uintptr(rc.Top), uintptr(rc.Right), uintptr(rc.Bottom),
-		uintptr(radius), uintptr(radius),
-	)
-	procSelectObject.Call(hdc, oldBrush)
-	procSelectObject.Call(hdc, oldPen)
+	oldB, _, _ := procSelectObject.Call(hdc, brush)
+	oldP, _, _ := procSelectObject.Call(hdc, pen)
+	if radius > 0 {
+		procRoundRect.Call(hdc, uintptr(rc.Left), uintptr(rc.Top), uintptr(rc.Right), uintptr(rc.Bottom), uintptr(radius), uintptr(radius))
+	} else {
+		procRectangle.Call(hdc, uintptr(rc.Left), uintptr(rc.Top), uintptr(rc.Right), uintptr(rc.Bottom))
+	}
+	procSelectObject.Call(hdc, oldB)
+	procSelectObject.Call(hdc, oldP)
 	procDeleteObject.Call(brush)
 	procDeleteObject.Call(pen)
 }
 
-func (a *appWindow) drawText(hdc uintptr, text string, rc winRect, font uintptr, col uintptr, flags uint32) {
+func (a *explorerWindow) drawLine(hdc uintptr, x1, y1, x2, y2 int32, col uintptr) {
+	pen, _, _ := procCreatePen.Call(psSolid, 1, col)
+	oldP, _, _ := procSelectObject.Call(hdc, pen)
+	procMoveToEx.Call(hdc, uintptr(x1), uintptr(y1), 0)
+	procLineTo.Call(hdc, uintptr(x2), uintptr(y2))
+	procSelectObject.Call(hdc, oldP)
+	procDeleteObject.Call(pen)
+}
+
+func (a *explorerWindow) drawText(hdc uintptr, text string, rc winRect, font uintptr, col uintptr, flags uint32) {
 	u, _ := windows.UTF16FromString(text)
 	if len(u) <= 1 {
 		return
 	}
-	oldFont, _, _ := procSelectObject.Call(hdc, font)
+	oldF, _, _ := procSelectObject.Call(hdc, font)
 	procSetTextColor.Call(hdc, col)
 	procSetBkMode.Call(hdc, transparentBk)
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)-1), uintptr(unsafe.Pointer(&rc)), uintptr(flags))
-	procSelectObject.Call(hdc, oldFont)
+	procSelectObject.Call(hdc, oldF)
 }
 
-func (a *appWindow) drawButton(hdc uintptr, b uiButton) {
-	bg := b.bg
-	if a.hoverID == b.id && b.hoverBg != 0 {
-		bg = b.hoverBg
+// drawFolderIcon paints a crisp classic Windows Explorer mini folder glyph.
+func (a *explorerWindow) drawFolderIcon(hdc uintptr, x, y int32) {
+	tab := winRect{x, y + a.s(1), x + a.s(7), y + a.s(5)}
+	body := winRect{x, y + a.s(3), x + a.s(15), y + a.s(13)}
+	a.drawBorderBox(hdc, tab, a.s(2), colFolderGold, colFolderEdge)
+	a.drawBorderBox(hdc, body, a.s(2), colFolderGold, colFolderEdge)
+}
+
+func (a *explorerWindow) drawToolbarBtn(hdc uintptr, id, label string, x, y, w, h int32, active bool) int32 {
+	rc := winRect{x, y, x + w, y + h}
+	a.hitBoxes = append(a.hitBoxes, uiHitBox{id: id, rect: rc})
+
+	if active {
+		a.drawBorderBox(hdc, rc, a.s(4), colSelFill, colAccentBlue)
+	} else if a.hoverID == id {
+		a.drawBorderBox(hdc, rc, a.s(4), colHoverFill, colBorder)
 	}
-	a.drawRoundBox(hdc, b.rect, a.s(8), bg, b.border)
-	a.drawText(hdc, b.label, b.rect, a.fontBold, b.fg, dtCenter|dtVCenter|dtSingleLine)
+	font := a.fontUI
+	col := colText
+	if active {
+		font = a.fontUIBold
+		col = colAccentBlue
+	}
+	a.drawText(hdc, label, rc, font, col, dtCenter|dtVCenter|dtSingleLine)
+	return x + w + a.s(4)
 }
 
-func (a *appWindow) drawPill(hdc uintptr, text string, x, y int32, fg, bg uintptr) int32 {
-	w := a.s(int32(len(text)*7 + 18))
-	h := a.s(20)
-	rc := winRect{Left: x, Top: y, Right: x + w, Bottom: y + h}
-	a.drawRoundBox(hdc, rc, a.s(10), bg, bg)
-	a.drawText(hdc, text, rc, a.fontLabel, fg, dtCenter|dtVCenter|dtSingleLine)
-	return w
+func (a *explorerWindow) activeNavLabel(id string) string {
+	for _, n := range navEntries {
+		if n.id == id {
+			return n.label
+		}
+	}
+	return "Overview"
 }
 
-func (a *appWindow) paint() {
+func (a *explorerWindow) paint() {
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(a.hwnd, uintptr(unsafe.Pointer(&ps)))
 	if hdc == 0 {
@@ -775,295 +1124,198 @@ func (a *appWindow) paint() {
 		procDeleteDC.Call(memDC)
 	}()
 
-	bgBrush, _, _ := procCreateSolidBrush.Call(colBg)
-	procFillRect.Call(memDC, uintptr(unsafe.Pointer(&rc)), bgBrush)
-	procDeleteObject.Call(bgBrush)
+	a.fillBox(memDC, rc, colWhite)
 
 	a.mu.Lock()
-	unlocked := a.unlocked
-	online := a.daemonOnline
-	busy := a.busy
-	errMsg := a.errMsg
-	infoMsg := a.infoMsg
+	nav := a.activeNav
+	days := a.rangeDays
 	snap := a.snap
+	notice := a.statusNotice
+	count := a.itemCount
 	a.mu.Unlock()
 
-	a.buttons = nil
+	a.hitBoxes = nil
 
-	if !unlocked {
-		a.paintLogin(memDC, rc, online, busy, errMsg, infoMsg)
-	} else {
-		a.paintDashboard(memDC, rc, snap, busy, errMsg)
+	cmdH := a.cmdBarH()
+	addrH := a.addrBarH()
+	statH := a.statusBarH()
+	navW := a.navPaneW()
+
+	// 1. TOP COMMAND BAR (Windows Explorer Ribbon / Toolbar)
+	a.fillBox(memDC, winRect{0, 0, w, cmdH}, colChromeBg)
+	a.drawLine(memDC, 0, cmdH-1, w, cmdH-1, colBorder)
+
+	bx := a.s(10)
+	by := a.s(6)
+	bh := cmdH - a.s(12)
+	bx = a.drawToolbarBtn(memDC, "cmd:refresh", "Refresh", bx, by, a.s(70), bh, false)
+	a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
+	bx += a.s(10)
+
+	bx = a.drawToolbarBtn(memDC, "cmd:days1", "Today", bx, by, a.s(58), bh, days == 1)
+	bx = a.drawToolbarBtn(memDC, "cmd:days7", "7 Days", bx, by, a.s(62), bh, days == 7)
+	bx = a.drawToolbarBtn(memDC, "cmd:days30", "30 Days", bx, by, a.s(68), bh, days == 30)
+
+	a.drawLine(memDC, bx+a.s(2), by+a.s(3), bx+a.s(2), by+bh-a.s(3), colBorder)
+	bx += a.s(10)
+	a.drawToolbarBtn(memDC, "cmd:export", "Export CSV", bx, by, a.s(86), bh, false)
+
+	// Right-side live daemon status pill
+	pillText := "Daemon Offline"
+	pillFg := colRed
+	pillBg := colRedBg
+	if snap != nil && snap.Online {
+		if snap.Paused {
+			pillText = "Tracking Paused"
+			pillFg = colAmber
+			pillBg = colAmberBg
+		} else {
+			pillText = "Tracking Active"
+			pillFg = colGreen
+			pillBg = colGreenBg
+		}
 	}
+	pillW := a.s(118)
+	pillRc := winRect{w - pillW - a.s(12), a.s(9), w - a.s(12), cmdH - a.s(9)}
+	a.drawBorderBox(memDC, pillRc, a.s(10), pillBg, pillBg)
+	a.drawText(memDC, pillText, pillRc, a.fontSmall, pillFg, dtCenter|dtVCenter|dtSingleLine)
+
+	// 2. ADDRESS BREADCRUMB BAR & SEARCH BOX
+	addrTop := cmdH
+	a.fillBox(memDC, winRect{0, addrTop, w, addrTop + addrH}, colWhite)
+	a.drawLine(memDC, 0, addrTop+addrH-1, w, addrTop+addrH-1, colBorder)
+
+	searchW := a.searchBoxW()
+	addrRc := winRect{a.s(12), addrTop + a.s(5), w - searchW - a.s(22), addrTop + addrH - a.s(5)}
+	a.drawBorderBox(memDC, addrRc, a.s(4), colWhite, colInputBord)
+	a.drawFolderIcon(memDC, addrRc.Left+a.s(8), addrRc.Top+a.s(6))
+
+	crumb := fmt.Sprintf("ScreenLog   >   %s", a.activeNavLabel(nav))
+	a.drawText(memDC, crumb, winRect{addrRc.Left + a.s(30), addrRc.Top, addrRc.Right - a.s(8), addrRc.Bottom}, a.fontUI, colText, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+
+	searchRc := winRect{w - searchW - a.s(12), addrTop + a.s(5), w - a.s(12), addrTop + addrH - a.s(5)}
+	a.drawBorderBox(memDC, searchRc, a.s(4), colWhite, colInputBord)
+
+	// 3. LEFT NAVIGATION PANE (Windows Explorer Sidebar)
+	bodyTop := cmdH + addrH
+	bodyBot := h - statH
+	a.fillBox(memDC, winRect{0, bodyTop, navW, bodyBot}, colChromeBg)
+	a.drawLine(memDC, navW, bodyTop, navW, bodyBot, colBorder)
+
+	a.drawText(memDC, "Quick access", winRect{a.s(14), bodyTop + a.s(10), navW - a.s(10), bodyTop + a.s(28)}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine)
+
+	ny := bodyTop + a.s(32)
+	rowH := a.s(30)
+	for _, entry := range navEntries {
+		itemRc := winRect{a.s(6), ny, navW - a.s(6), ny + rowH}
+		hitID := "nav:" + entry.id
+		a.hitBoxes = append(a.hitBoxes, uiHitBox{id: hitID, rect: itemRc})
+
+		isActive := nav == entry.id
+		if isActive {
+			a.drawBorderBox(memDC, itemRc, a.s(4), colSelFill, colSelFill)
+			a.fillBox(memDC, winRect{itemRc.Left, itemRc.Top + a.s(6), itemRc.Left + a.s(3), itemRc.Bottom - a.s(6)}, colAccentBlue)
+		} else if a.hoverID == hitID {
+			a.drawBorderBox(memDC, itemRc, a.s(4), colHoverFill, colHoverFill)
+		}
+
+		a.drawFolderIcon(memDC, itemRc.Left+a.s(10), itemRc.Top+a.s(8))
+		f := a.fontUI
+		if isActive {
+			f = a.fontUIBold
+		}
+		a.drawText(memDC, entry.label, winRect{itemRc.Left + a.s(32), itemRc.Top, itemRc.Right - a.s(8), itemRc.Bottom}, f, colText, dtLeft|dtVCenter|dtSingleLine)
+		ny += rowH + a.s(2)
+	}
+
+	// Bottom storage info in Navigation Pane
+	infoTop := bodyBot - a.s(62)
+	if infoTop > ny+a.s(16) {
+		a.drawLine(memDC, a.s(12), infoTop, navW-a.s(12), infoTop, colBorder)
+		modeLbl := "Local Storage"
+		dbLbl := "30-day rolling log"
+		if snap != nil && snap.Online {
+			if snap.ServiceMode {
+				modeLbl = "Hardened Service"
+			} else {
+				modeLbl = "Portable Mode"
+			}
+			dbLbl = fmt.Sprintf("DB %s  (%d sessions)", FormatBytes(snap.DBSizeBytes), snap.SessionCount)
+		}
+		a.drawText(memDC, modeLbl, winRect{a.s(14), infoTop + a.s(8), navW - a.s(10), infoTop + a.s(26)}, a.fontUIBold, colText, dtLeft|dtSingleLine|dtEndEllipsis)
+		a.drawText(memDC, dbLbl, winRect{a.s(14), infoTop + a.s(26), navW - a.s(10), infoTop + a.s(44)}, a.fontSmall, colMuted, dtLeft|dtSingleLine|dtEndEllipsis)
+	}
+
+	// 4. OVERVIEW SUMMARY STRIP (above ListView when Overview is selected)
+	if nav == "overview" {
+		sumH := a.summaryH()
+		sumRc := winRect{navW + 1, bodyTop, w, bodyTop + sumH}
+		a.fillBox(memDC, sumRc, colSummaryBg)
+		a.drawLine(memDC, navW+1, bodyTop+sumH-1, w, bodyTop+sumH-1, colBorder)
+
+		activeStr, idleStr, nowStr, recStr := "-", "-", "Waiting for daemon...", "-"
+		if snap != nil && snap.Online {
+			activeStr = FormatDuration(snap.ActiveSeconds)
+			idleStr = FormatDuration(snap.IdleSeconds)
+			if snap.CurrentProcess != "" {
+				nowStr = snap.CurrentProcess
+				if snap.CurrentTitle != "" {
+					nowStr += " - " + snap.CurrentTitle
+				}
+			} else {
+				nowStr = "Idle"
+			}
+			recStr = fmt.Sprintf("%d sessions / %d tabs", snap.SessionCount, snap.BrowserCount)
+		}
+
+		availW := w - (navW + 1)
+		colW := availW / 4
+		metrics := [][2]string{
+			{"Active Time", activeStr},
+			{"Idle Time", idleStr},
+			{"Now Tracking", nowStr},
+			{"30-Day Database", recStr},
+		}
+		for i, m := range metrics {
+			cx := navW + 1 + int32(i)*colW
+			if i > 0 {
+				a.drawLine(memDC, cx, bodyTop+a.s(12), cx, bodyTop+sumH-a.s(12), colBorder)
+			}
+			a.drawText(memDC, m[0], winRect{cx + a.s(14), bodyTop + a.s(10), cx + colW - a.s(10), bodyTop + a.s(26)}, a.fontSmall, colMuted, dtLeft|dtSingleLine)
+			valFont := a.fontKPI
+			valCol := colText
+			if i == 0 {
+				valCol = colAccentBlue
+			} else if i >= 2 {
+				valFont = a.fontUIBold
+			}
+			a.drawText(memDC, m[1], winRect{cx + a.s(14), bodyTop + a.s(28), cx + colW - a.s(10), bodyTop + sumH - a.s(8)}, valFont, valCol, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+		}
+	}
+
+	// 5. BOTTOM STATUS BAR (Classic Windows Explorer Footer)
+	statRc := winRect{0, bodyBot, w, h}
+	a.fillBox(memDC, statRc, colChromeBg)
+	a.drawLine(memDC, 0, bodyBot, w, bodyBot, colBorder)
+
+	leftStat := fmt.Sprintf("%d items", count)
+	if count == 1 {
+		leftStat = "1 item"
+	}
+	if notice != "" {
+		leftStat += "   |   " + notice
+	} else if snap != nil && snap.Online {
+		leftStat += fmt.Sprintf("   |   Active: %s   |   Idle: %s", FormatDuration(snap.ActiveSeconds), FormatDuration(snap.IdleSeconds))
+	} else {
+		leftStat += "   |   Daemon offline"
+	}
+	a.drawText(memDC, leftStat, winRect{a.s(12), bodyBot, w - a.s(190), h}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+
+	rightStat := "Local Desktop Only"
+	if snap != nil && snap.Online {
+		rightStat = "Updated " + snap.UpdatedAt.Format("15:04:05")
+	}
+	a.drawText(memDC, rightStat, winRect{w - a.s(185), bodyBot, w - a.s(12), h}, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
 
 	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, srcCopy)
-}
-
-func (a *appWindow) paintLogin(hdc uintptr, rc winRect, online, busy bool, errMsg, infoMsg string) {
-	cardW := a.s(360)
-	cardH := a.s(245)
-	cardX := (rc.Right - cardW) / 2
-	cardY := a.s(145)
-
-	cardRc := winRect{Left: cardX, Top: cardY, Right: cardX + cardW, Bottom: cardY + cardH}
-	a.drawRoundBox(hdc, cardRc, a.s(12), colSurface, colBorder)
-
-	a.drawText(hdc, "ScreenLog", winRect{cardX + a.s(24), cardY + a.s(22), cardX + a.s(210), cardY + a.s(52)}, a.fontTitle, colText, dtLeft|dtVCenter|dtSingleLine)
-
-	if online {
-		a.drawPill(hdc, "ONLINE", cardX+cardW-a.s(86), cardY+a.s(27), colOk, colOkBg)
-	} else {
-		a.drawPill(hdc, "OFFLINE", cardX+cardW-a.s(92), cardY+a.s(27), colDanger, colDangerBg)
-	}
-
-	a.drawText(hdc, "Local Activity & Browser Monitor", winRect{cardX + a.s(24), cardY + a.s(52), cardX + cardW - a.s(24), cardY + a.s(72)}, a.fontSub, colMuted, dtLeft|dtSingleLine)
-	a.drawText(hdc, "MASTER PASSWORD", winRect{cardX + a.s(24), cardY + a.s(82), cardX + cardW - a.s(24), cardY + a.s(98)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-
-	// Input container border around native EDIT box
-	inputRc := winRect{cardX + a.s(24), cardY + a.s(102), cardX + cardW - a.s(24), cardY + a.s(138)}
-	a.drawRoundBox(hdc, inputRc, a.s(8), colBg, colBorder)
-
-	btnLabel := "Unlock"
-	if busy {
-		btnLabel = "Unlocking..."
-	}
-	unlockBtn := uiButton{
-		id:      "unlock",
-		label:   btnLabel,
-		rect:    winRect{cardX + a.s(24), cardY + a.s(154), cardX + cardW - a.s(24), cardY + a.s(190)},
-		bg:      colAccent,
-		hoverBg: colAccentHover,
-		fg:      colAccentDark,
-		border:  colAccent,
-	}
-	a.buttons = append(a.buttons, unlockBtn)
-	a.drawButton(hdc, unlockBtn)
-
-	msgRc := winRect{cardX + a.s(24), cardY + a.s(202), cardX + cardW - a.s(24), cardY + a.s(232)}
-	if errMsg != "" {
-		a.drawText(hdc, errMsg, msgRc, a.fontSmall, colDanger, dtLeft|dtSingleLine|dtEndEllipsis)
-	} else if infoMsg != "" {
-		a.drawText(hdc, infoMsg, msgRc, a.fontSmall, colAccent, dtLeft|dtSingleLine|dtEndEllipsis)
-	} else {
-		a.drawText(hdc, "100% local · Protected desktop shortcut", msgRc, a.fontSmall, colMuted, dtCenter|dtSingleLine)
-	}
-}
-
-func (a *appWindow) paintDashboard(hdc uintptr, rc winRect, snap *DashboardSnapshot, busy bool, errMsg string) {
-	pad := a.s(18)
-	w := rc.Right
-
-	// Header bar
-	hdrH := a.s(54)
-	hdrRc := winRect{0, 0, w, hdrH}
-	hdrBrush, _, _ := procCreateSolidBrush.Call(colSurface)
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&hdrRc)), hdrBrush)
-	procDeleteObject.Call(hdrBrush)
-
-	a.drawText(hdc, "ScreenLog", winRect{pad, a.s(12), a.s(150), a.s(42)}, a.fontTitle, colText, dtLeft|dtVCenter|dtSingleLine)
-
-	if snap == nil || !snap.Online {
-		a.drawPill(hdc, "OFFLINE", a.s(132), a.s(17), colDanger, colDangerBg)
-	} else if snap.Paused {
-		a.drawPill(hdc, "PAUSED", a.s(132), a.s(17), colWarn, colWarnBg)
-	} else {
-		a.drawPill(hdc, "ACTIVE", a.s(132), a.s(17), colOk, colOkBg)
-	}
-
-	lockBtn := uiButton{
-		id:      "lock",
-		label:   "Lock",
-		rect:    winRect{w - pad - a.s(64), a.s(13), w - pad, a.s(41)},
-		bg:      colBg,
-		hoverBg: colSurfaceHov,
-		fg:      colText,
-		border:  colBorder,
-	}
-	webBtn := uiButton{
-		id:      "web",
-		label:   "Web UI",
-		rect:    winRect{lockBtn.rect.Left - a.s(80), a.s(13), lockBtn.rect.Left - a.s(8), a.s(41)},
-		bg:      colBg,
-		hoverBg: colSurfaceHov,
-		fg:      colAccent,
-		border:  colBorder,
-	}
-	a.buttons = append(a.buttons, webBtn, lockBtn)
-	a.drawButton(hdc, webBtn)
-	a.drawButton(hdc, lockBtn)
-
-	y := hdrH + a.s(14)
-
-	// 2 KPI Cards
-	gap := a.s(12)
-	kpiW := (w - pad*2 - gap) / 2
-	kpiH := a.s(70)
-	kpi1 := winRect{pad, y, pad + kpiW, y + kpiH}
-	kpi2 := winRect{pad + kpiW + gap, y, w - pad, y + kpiH}
-	a.drawRoundBox(hdc, kpi1, a.s(10), colSurface, colBorder)
-	a.drawRoundBox(hdc, kpi2, a.s(10), colSurface, colBorder)
-
-	activeVal := "0s"
-	idleVal := "0s"
-	if snap != nil {
-		activeVal = FormatDuration(snap.ActiveSeconds)
-		idleVal = FormatDuration(snap.IdleSeconds)
-	}
-	a.drawText(hdc, "ACTIVE (24H)", winRect{kpi1.Left + a.s(14), kpi1.Top + a.s(10), kpi1.Right - a.s(10), kpi1.Top + a.s(26)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-	a.drawText(hdc, activeVal, winRect{kpi1.Left + a.s(14), kpi1.Top + a.s(28), kpi1.Right - a.s(10), kpi1.Bottom - a.s(8)}, a.fontKPI, colAccent, dtLeft|dtVCenter|dtSingleLine)
-
-	a.drawText(hdc, "IDLE (24H)", winRect{kpi2.Left + a.s(14), kpi2.Top + a.s(10), kpi2.Right - a.s(10), kpi2.Top + a.s(26)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-	a.drawText(hdc, idleVal, winRect{kpi2.Left + a.s(14), kpi2.Top + a.s(28), kpi2.Right - a.s(10), kpi2.Bottom - a.s(8)}, a.fontKPI, colText, dtLeft|dtVCenter|dtSingleLine)
-
-	y += kpiH + a.s(12)
-
-	// Current Foreground + Health Card
-	nowH := a.s(70)
-	nowRc := winRect{pad, y, w - pad, y + nowH}
-	a.drawRoundBox(hdc, nowRc, a.s(10), colSurface, colBorder)
-	a.drawText(hdc, "NOW TRACKING", winRect{nowRc.Left + a.s(14), nowRc.Top + a.s(9), nowRc.Right - a.s(14), nowRc.Top + a.s(24)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-
-	curLine := "Waiting for activity..."
-	metaLine := "Local SQLite (30-day rolling)"
-	if snap != nil {
-		if snap.CurrentProcess != "" {
-			if snap.CurrentTitle != "" {
-				curLine = snap.CurrentProcess + " — " + snap.CurrentTitle
-			} else {
-				curLine = snap.CurrentProcess
-			}
-		}
-		mode := "Portable Mode"
-		if snap.ServiceMode {
-			mode = "Hardened Service Mode"
-		}
-		metaLine = fmt.Sprintf("%s  ·  DB %s  ·  %d sessions  ·  %d tabs",
-			mode, FormatBytes(snap.DBSizeBytes), snap.SessionCount, snap.BrowserCount)
-	}
-	a.drawText(hdc, curLine, winRect{nowRc.Left + a.s(14), nowRc.Top + a.s(26), nowRc.Right - a.s(14), nowRc.Top + a.s(46)}, a.fontBold, colText, dtLeft|dtSingleLine|dtEndEllipsis)
-	a.drawText(hdc, metaLine, winRect{nowRc.Left + a.s(14), nowRc.Top + a.s(47), nowRc.Right - a.s(14), nowRc.Bottom - a.s(6)}, a.fontSmall, colMuted, dtLeft|dtSingleLine|dtEndEllipsis)
-
-	y += nowH + a.s(12)
-
-	// Top Apps Card
-	appsH := a.s(154)
-	appsRc := winRect{pad, y, w - pad, y + appsH}
-	a.drawRoundBox(hdc, appsRc, a.s(10), colSurface, colBorder)
-	a.drawText(hdc, "TOP APPS (24H)", winRect{appsRc.Left + a.s(14), appsRc.Top + a.s(10), appsRc.Right - a.s(14), appsRc.Top + a.s(26)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-
-	if snap == nil || len(snap.TopApps) == 0 {
-		a.drawText(hdc, "No app usage recorded yet.", winRect{appsRc.Left + a.s(14), appsRc.Top + a.s(42), appsRc.Right - a.s(14), appsRc.Top + a.s(64)}, a.fontBody, colMuted, dtLeft|dtSingleLine)
-	} else {
-		maxSec := snap.TopApps[0].TotalSeconds
-		if maxSec <= 0 {
-			maxSec = 1
-		}
-		rowY := appsRc.Top + a.s(30)
-		for _, item := range snap.TopApps {
-			nameRc := winRect{appsRc.Left + a.s(14), rowY, appsRc.Left + a.s(175), rowY + a.s(20)}
-			a.drawText(hdc, item.ProcessName, nameRc, a.fontBody, colText, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-
-			barLeft := appsRc.Left + a.s(182)
-			barRight := appsRc.Right - a.s(82)
-			barTop := rowY + a.s(6)
-			barBot := rowY + a.s(14)
-			a.drawRoundBox(hdc, winRect{barLeft, barTop, barRight, barBot}, a.s(4), colBarBg, colBarBg)
-			fillW := int32((int64(barRight-barLeft) * item.TotalSeconds) / maxSec)
-			if fillW < a.s(4) {
-				fillW = a.s(4)
-			}
-			a.drawRoundBox(hdc, winRect{barLeft, barTop, barLeft + fillW, barBot}, a.s(4), colAccent, colAccent)
-
-			durRc := winRect{appsRc.Right - a.s(76), rowY, appsRc.Right - a.s(14), rowY + a.s(20)}
-			a.drawText(hdc, FormatDuration(item.TotalSeconds), durRc, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
-			rowY += a.s(24)
-		}
-	}
-
-	y += appsH + a.s(12)
-
-	// Top Domains Card
-	domH := a.s(126)
-	domRc := winRect{pad, y, w - pad, y + domH}
-	a.drawRoundBox(hdc, domRc, a.s(10), colSurface, colBorder)
-	a.drawText(hdc, "TOP WEBSITES (24H)", winRect{domRc.Left + a.s(14), domRc.Top + a.s(10), domRc.Right - a.s(14), domRc.Top + a.s(26)}, a.fontLabel, colMuted, dtLeft|dtSingleLine)
-
-	if snap == nil || len(snap.TopDomains) == 0 {
-		a.drawText(hdc, "No browser domains recorded yet.", winRect{domRc.Left + a.s(14), domRc.Top + a.s(40), domRc.Right - a.s(14), domRc.Top + a.s(62)}, a.fontBody, colMuted, dtLeft|dtSingleLine)
-	} else {
-		maxSec := snap.TopDomains[0].TotalSeconds
-		if maxSec <= 0 {
-			maxSec = 1
-		}
-		rowY := domRc.Top + a.s(30)
-		for _, item := range snap.TopDomains {
-			nameRc := winRect{domRc.Left + a.s(14), rowY, domRc.Left + a.s(195), rowY + a.s(19)}
-			a.drawText(hdc, item.Domain, nameRc, a.fontBody, colText, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-
-			barLeft := domRc.Left + a.s(202)
-			barRight := domRc.Right - a.s(82)
-			barTop := rowY + a.s(6)
-			barBot := rowY + a.s(13)
-			a.drawRoundBox(hdc, winRect{barLeft, barTop, barRight, barBot}, a.s(4), colBarBg, colBarBg)
-			fillW := int32((int64(barRight-barLeft) * item.TotalSeconds) / maxSec)
-			if fillW < a.s(4) {
-				fillW = a.s(4)
-			}
-			a.drawRoundBox(hdc, winRect{barLeft, barTop, barLeft + fillW, barBot}, a.s(4), colOk, colOk)
-
-			durRc := winRect{domRc.Right - a.s(76), rowY, domRc.Right - a.s(14), rowY + a.s(19)}
-			a.drawText(hdc, FormatDuration(item.TotalSeconds), durRc, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
-			rowY += a.s(22)
-		}
-	}
-
-	y += domH + a.s(14)
-
-	// Bottom Action Row
-	btnH := a.s(32)
-	refreshBtn := uiButton{
-		id:      "refresh",
-		label:   "Refresh",
-		rect:    winRect{pad, y, pad + a.s(86), y + btnH},
-		bg:      colSurface,
-		hoverBg: colSurfaceHov,
-		fg:      colText,
-		border:  colBorder,
-	}
-
-	pauseLbl := "Pause"
-	pauseBg := colWarnBg
-	pauseFg := colWarn
-	pauseBorder := colWarn
-	if snap != nil && snap.Paused {
-		pauseLbl = "Resume"
-		pauseBg = colOkBg
-		pauseFg = colOk
-		pauseBorder = colOk
-	}
-	if busy {
-		pauseLbl = "..."
-	}
-	pauseBtn := uiButton{
-		id:      "pause",
-		label:   pauseLbl,
-		rect:    winRect{refreshBtn.rect.Right + a.s(10), y, refreshBtn.rect.Right + a.s(100), y + btnH},
-		bg:      pauseBg,
-		hoverBg: colSurfaceHov,
-		fg:      pauseFg,
-		border:  pauseBorder,
-	}
-	a.buttons = append(a.buttons, refreshBtn, pauseBtn)
-	a.drawButton(hdc, refreshBtn)
-	a.drawButton(hdc, pauseBtn)
-
-	statusRight := ""
-	statusCol := colMuted
-	if errMsg != "" {
-		statusRight = errMsg
-		statusCol = colDanger
-	} else if snap != nil {
-		statusRight = "Updated " + snap.UpdatedAt.Format("15:04:05")
-	}
-	a.drawText(hdc, statusRight, winRect{pauseBtn.rect.Right + a.s(12), y, w - pad, y + btnH}, a.fontSmall, statusCol, dtRight|dtVCenter|dtSingleLine|dtEndEllipsis)
 }
