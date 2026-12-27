@@ -3,6 +3,8 @@
 package platform
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -31,4 +33,47 @@ func TestWindowsMonitorAndUIAInit(t *testing.T) {
 		t.Fatalf("UIA Extract failed: %v", err)
 	}
 	t.Logf("UIA Extract completed cleanly: title=%q url=%q", res.PageTitle, res.URL)
+}
+
+func TestProtectedDesktopShortcut(t *testing.T) {
+	tmp := t.TempDir()
+	lnk := filepath.Join(tmp, "ScreenLog.lnk")
+	target, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	restored, err := EnsureProtectedDesktopShortcut(lnk, target, "--bind 127.0.0.1:47821", "ScreenLog Test", false)
+	if err != nil {
+		t.Fatalf("EnsureProtectedDesktopShortcut failed: %v", err)
+	}
+	if !restored {
+		t.Fatalf("expected restored=true on first creation")
+	}
+	fi, err := os.Stat(lnk)
+	if err != nil || fi.Size() == 0 {
+		t.Fatalf("expected non-empty .lnk file, err=%v", err)
+	}
+
+	// Second call should see existing shortcut and not recreate it.
+	restored2, err := EnsureProtectedDesktopShortcut(lnk, target, "--bind 127.0.0.1:47821", "ScreenLog Test", false)
+	if err != nil {
+		t.Fatalf("second EnsureProtectedDesktopShortcut failed: %v", err)
+	}
+	if restored2 {
+		t.Fatalf("expected restored=false when shortcut already exists")
+	}
+
+	// Direct removal should be blocked by ReadOnly + Deny-Delete ACL.
+	if err := os.Remove(lnk); err == nil {
+		t.Fatalf("expected direct os.Remove on locked shortcut to fail, but it succeeded")
+	}
+
+	// Authorized removal must unlock and delete cleanly.
+	if err := RemoveProtectedDesktopShortcut(lnk); err != nil {
+		t.Fatalf("RemoveProtectedDesktopShortcut failed: %v", err)
+	}
+	if _, err := os.Stat(lnk); !os.IsNotExist(err) {
+		t.Fatalf("expected shortcut to be removed")
+	}
 }
