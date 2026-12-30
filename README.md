@@ -1,117 +1,125 @@
-# ScreenLog - Standalone Tamper-Resistant Activity & Browser Tracker
+# ScreenLog
 
-A 100% local, offline-first, standalone Windows application compiled to a **single native Go binary** (`timetracker.exe`, `CGO_ENABLED=0`, zero external runtimes, **zero browser extensions**) that silently tracks active windows, idle time, and browser tab URLs/titles with a rolling 30-day SQLite retention policy and Master Password protection.
+**ScreenLog** is a lightweight, private Windows app that automatically tracks which applications and websites you use — and lets you review your activity anytime from a simple desktop app.
+
+- **100% Private & Offline** — Everything is saved locally on your computer. Nothing is uploaded or shared.
+- **No Browser Extensions Needed** — Automatically works with Chrome, Edge, Brave, Firefox, Opera, Vivaldi, and Arc (including Private/Incognito windows).
+- **Automatic 30-Day History** — Keeps a rolling 30-day history of your app and website activity.
+- **Password-Protected Controls** — Anyone can open the app to view activity, while your **Master Password** protects pausing, stopping, or uninstalling ScreenLog.
 
 ---
 
-## 1. Install on Any Windows Computer (No Git or Go Required)
+## How to Install (Windows)
 
-Choose whichever deployment option fits your target computer:
+### Recommended: Standard Install (Best Protection)
 
-### Option A — One-Line PowerShell Install (Fastest, Requires Internet)
+Use this option if you have **Administrator** access on the computer. ScreenLog will run quietly in the background for all users and start automatically whenever Windows boots.
 
-Downloads the latest prebuilt `ScreenLog-Portable.zip` from [GitHub Releases](https://github.com/mihu19/ScreenLog/releases/latest), verifies its SHA-256 checksum, and runs the installer automatically.
-
-#### Hardened Service Mode (Recommended — Admin PowerShell)
-1. Press `Win + X` → **Terminal (Admin)** or **Windows PowerShell (Admin)**.
-2. Run:
+1. Press **`Win + X`** on your keyboard and select **Terminal (Admin)** or **Windows PowerShell (Admin)**.
+2. Copy and paste this command, then press **Enter**:
    ```powershell
    irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1 | iex
    ```
-3. When prompted, enter and confirm your **Master Password** (minimum 8 characters). This protects stopping, pausing, or uninstalling ScreenLog — viewing the local desktop dashboard itself requires **no password**.
+3. Follow the prompt to create a **Master Password** (at least 8 characters). Keep this password safe — you will need it if you ever want to pause, update, or uninstall ScreenLog.
 
-#### Portable User Mode (No Admin Rights Needed)
-1. Open a regular **PowerShell** window.
-2. Run:
+### No Admin Rights? Use Portable Mode
+
+If you do not have Administrator access, you can install ScreenLog just for your Windows user account:
+
+1. Open **Windows PowerShell** (no Admin required).
+2. Copy and paste this command, then press **Enter**:
    ```powershell
    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1))) -PortableUserMode
    ```
-3. Enter and confirm your **Master Password** when prompted. Files are installed into `%LOCALAPPDATA%\ScreenLog`.
+3. Create your **Master Password** when prompted.
 
----
+<details>
+<summary><strong>Offline PC or Manual ZIP Download?</strong> (Click to expand)</summary>
 
-### Option B — Download ZIP Manually (No Cloning, Works Without `irm | iex`)
-
-1. Go to [Releases](https://github.com/mihu19/ScreenLog/releases/latest) and download **`ScreenLog-Portable.zip`**.
-2. Right-click `ScreenLog-Portable.zip` → **Properties** → check **Unblock** (if shown) → **OK**, then **Extract All...**.
-3. Open **PowerShell** inside the extracted folder (as **Administrator** for Service Mode, or standard user for Portable Mode) and run:
-   - **Hardened Service Mode (Admin):**
+1. Download **`ScreenLog-Portable.zip`** from the [Latest Release](https://github.com/mihu19/ScreenLog/releases/latest) page.
+2. Right-click the ZIP file → **Properties** → check **Unblock** (if shown) → click **OK**, then **Extract All**.
+   - *To install on an offline computer, copy the extracted folder onto a USB drive first.*
+3. Open **PowerShell** inside the extracted folder (as **Administrator** for Standard Install, or normal PowerShell for Portable Mode):
+   - **Standard Install (Admin):**
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install.ps1
      ```
-   - **Portable User Mode (No Admin):**
+   - **Portable Mode (No Admin):** *(Copy the folder onto the PC first if installing from a USB drive.)*
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install.ps1 -PortableUserMode
      ```
-4. Set your **Master Password** when prompted.
+4. Enter and confirm your **Master Password** when prompted.
 
-> **Note:** Using `powershell -ExecutionPolicy Bypass -File .\install.ps1` prevents Windows' default *"running scripts is disabled on this system"* error on fresh machines.
-
----
-
-### Option C — Offline / USB Stick Deployment (Zero Internet on Target PC)
-
-1. Either download `ScreenLog-Portable.zip` once from [Releases](https://github.com/mihu19/ScreenLog/releases/latest) and extract it onto a USB drive, **or** build it locally on your dev PC:
-   ```powershell
-   .\scripts\build.ps1
-   ```
-   and copy the `dist\TimeTracker-Portable\` folder onto a USB drive.
-2. Plug the USB drive into any offline Windows PC and run:
-   - **Hardened Service Mode (Admin PowerShell):**
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\install.ps1
-     ```
-     *(After installation finishes, you can unplug the USB drive — everything is copied to `C:\Program Files\TimeTracker`.)*
-   - **Portable User Mode (No Admin):**
-     Copy the USB folder onto the PC (for example, `C:\Users\<Name>\AppData\Local\ScreenLog`) first so the auto-start entry stays valid after unplugging the USB, then run:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\install.ps1 -PortableUserMode
-     ```
+</details>
 
 ---
 
-## 2. Update Without Uninstalling
+## Viewing Your Activity
 
-To update an existing installation to the latest GitHub Release **in place** (preserving your Master Password, settings, and all 30-day activity history):
+After installing, double-click the **ScreenLog** shortcut on your Desktop.
 
-- **Service Mode (Admin PowerShell):**
+- **No password is needed** to open the app and view reports.
+- Use the left sidebar to switch views:
+  - **Overview** — Quick summary of your screen time and top apps
+  - **App Usage** — Time spent in each program (with search and a 30-day calendar picker)
+  - **Web Domains** — Websites visited most often
+  - **Browser History** — Specific pages and titles visited
+  - **Sessions** — Timeline of active sessions
+- The Desktop shortcut is protected against accidental deletion and will restore itself automatically if removed.
+
+---
+
+## How to Update
+
+Updating keeps your Master Password and all saved 30-day history intact. Open PowerShell and run the command matching your install type, then enter your Master Password when prompted:
+
+- **Standard Install (Admin PowerShell):**
   ```powershell
   irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1 | iex
   ```
-- **Portable User Mode (Regular PowerShell):**
+- **Portable Mode (Regular PowerShell):**
   ```powershell
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1))) -PortableUserMode
   ```
 
-Enter your Master Password once when prompted to authorize the temporary restart — ScreenLog downloads the latest release, swaps the binaries cleanly, and restarts automatically.
+---
+
+## How to Uninstall
+
+You will be asked for your **Master Password** to confirm removal.
+
+- **Standard Install (Admin PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "C:\Program Files\TimeTracker\uninstall.ps1"
+  ```
+- **Portable Mode (Regular PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ScreenLog\uninstall.ps1" -PortableUserMode
+  ```
+
+> **Tip:** Add `-PurgeData` to the end of the command above if you also want to permanently delete all saved activity history and settings.
 
 ---
 
-## 3. Service Mode vs. Portable Mode
+## Standard Install vs. Portable Mode
 
-| Feature | Hardened Service Mode (Default) | Portable User Mode (`-PortableUserMode`) |
+| | Standard Install (Default) | Portable Mode |
 | --- | --- | --- |
-| **Admin Required** | Yes | No |
-| **Install Location** | `C:\Program Files\TimeTracker` | `%LOCALAPPDATA%\ScreenLog` (or extracted folder) |
-| **Data & DB Location** | `C:\ProgramData\TimeTracker` | `<InstallFolder>\data` |
-| **Auto-Start** | `LocalSystem` Windows Services (`Automatic`) + logon task | Current-user Registry `Run` key |
-| **Tamper Resistance** | Locked NTFS ACLs, locked service DACLs, paired self-healing services | Hardened process DACLs + paired watchdog auto-respawn |
-| **Desktop Shortcut** | Pinned to Public Desktop (`ScreenLog.lnk`), Read-Only `(RX)` ACL + 5s auto-restore | Pinned to User Desktop (`ScreenLog.lnk`), Read-Only `(RX)` ACL + 5s auto-restore |
-| **Uninstall Protection** | Master Password + Admin required | Master Password required |
+| **Administrator required** | Yes | No |
+| **Starts automatically** | Yes (Windows Service) | Yes (when you sign in) |
+| **Protection against closing** | High (system service + self-healing) | Medium (background watchdog) |
+| **Install folder** | `C:\Program Files\TimeTracker` | `%LOCALAPPDATA%\ScreenLog` |
+| **Data folder** | `C:\ProgramData\TimeTracker` | `%LOCALAPPDATA%\ScreenLog\data` |
 
 ---
 
-## 4. Using the Local Desktop App, CLI, and Uninstaller
+## For Advanced Users & Developers
 
-### Local Desktop App (`ScreenLog` Desktop Shortcut — Windows Explorer Style)
-Installation automatically pins a **ScreenLog** shortcut onto the Desktop that opens the local Windows File Explorer-style desktop GUI (`screenlog-gui.exe`):
-- **No Password Needed to View:** Opens straight into your local activity dashboard with **zero login prompt**.
-- **Local Desktop Only (No Browser UI):** There is no browser dashboard; the activity dashboard opens exclusively from the Desktop app.
-- **Windows File Explorer Layout:** Clean top Command Bar (`Refresh`, `Today / 7 Days / 30 Days`, `Active` status badge), Address Breadcrumb & live Search Bar, Left `Quick access` Navigation Pane (`Overview`, `App Usage`, `Web Domains`, `Browser History`, `Sessions`), native Explorer-themed Details ListView, and bottom Status Bar (`screenlog-gui.exe` is excluded from App Usage).
-- **Protected & Unremovable Shortcut:** Hardened with `ReadOnly` + allow-only `(RX)` NTFS ACLs so deleting or renaming it from the Desktop is blocked (`Access Denied`) while double-clicking opens normally. If removed by force, the running service/daemon automatically restores it within **5 seconds**. It is only removed during a Master-Password-authorized uninstall.
+<details>
+<summary><strong>Command-Line Tools & Exporting Data</strong></summary>
 
-### CLI Commands
-From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LOCALAPPDATA%\ScreenLog` in Portable Mode):
+From the install folder (`C:\Program Files\TimeTracker` or `%LOCALAPPDATA%\ScreenLog`):
+
 ```powershell
 .\timetracker.exe status
 .\timetracker.exe report --view summary --days 7
@@ -124,100 +132,31 @@ From the install folder (`C:\Program Files\TimeTracker` in Service Mode, or `%LO
 .\timetracker.exe resume
 .\timetracker.exe passwd
 ```
-*(In Portable Mode, pass `--data-dir .\data` if invoking from outside the folder.)*
 
-### Uninstall (Master Password Required)
-- **Hardened Service Mode (Admin PowerShell):**
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File "C:\Program Files\TimeTracker\uninstall.ps1"
-  ```
-  Add `-PurgeData` to also delete the SQLite database and config in `C:\ProgramData\TimeTracker`.
-- **Portable User Mode:**
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ScreenLog\uninstall.ps1" -PortableUserMode
-  ```
-  Add `-PurgeData` to also delete the `data` folder.
+*(In Portable Mode, add `--data-dir .\data` if running from outside the install folder.)*
 
----
+</details>
 
-## 5. Architecture Overview
+<details>
+<summary><strong>Building from Source</strong></summary>
 
-### Chosen Stack
-- **Language:** **Go 1.26** (`CGO_ENABLED=0 -trimpath -ldflags "-s -w"`) compiled to a single static Windows binary (`~11 MB`, `< 25 MB` RAM, `< 1%` average CPU, zero Python/Node/.NET/DLL dependencies).
-- **Database:** Embedded pure-Go SQLite (`modernc.org/sqlite`) in **WAL mode** (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-4000`).
-- **Authentication:** Salted **Argon2id** (`m=65536 KiB, t=3, p=4`, 16-byte CSPRNG salt, constant-time verify + exponential brute-force lockout). Zero hardcoded passwords or plaintext secrets.
-- **OS Abstraction Layer (`internal/platform`):** All Win32 hooks, COM UI Automation, Windows SCM services, and NTFS ACLs live behind clean Go interfaces (`ActivityMonitor`, `BrowserTabExtractor`) with `_windows.go` and `_other.go` files so macOS/Linux backends can be added cleanly.
+ScreenLog is written in **Go** (1.26+) with an embedded SQLite database and native Win32 desktop UI — zero external runtime dependencies.
 
-### Native Extension-Free Browser Tab Tracking
-Tracks active browser tab **URLs and page titles directly from Windows** with **no browser extensions to install, pair, or tamper with**:
-- Supports **Chrome, Edge, Brave, Opera, Vivaldi, Arc, Firefox** (and Firefox forks like Waterfox/LibreWolf/Zen).
-- Uses a pure-Go COM **Windows UI Automation (`IUIAutomation`)** client (`internal/platform/win_uia_windows.go`) running on a dedicated MTA thread:
-  1. **Address Bar Extraction:** Queries `Edit` controls via `AutomationId` (e.g., Firefox's `urlbar-input`), localized address-bar `Name` patterns, and URL pattern heuristics to read the exact URL via `UIA_ValueValuePropertyId`.
-  2. **Document Control Fallback:** If the browser is in fullscreen (`F11`) or hides the toolbar, reads the active `Document` control's `Value` property to recover the page URL.
-  3. **Incognito / Private Windows:** Automatically works in Incognito/InPrivate/Private Browsing windows without needing any browser permission, flagging `is_incognito = 1` when private title markers are present.
-  4. **Zero-Load Caching:** Only invokes UIA when a browser window is focused and either the window handle/title changes (caught immediately via `SetWinEventHook`) or every 2 seconds.
-
-### Process Model (Service + Watchdog + Session 0 Bridge)
-1. **Hardened Service Mode:**
-   - **`TimeTrackerSvc` (`LocalSystem`, `Automatic`):** Owns the SQLite database (`C:\ProgramData\TimeTracker\activity.db`), Argon2id config (`config.json`), authenticated `127.0.0.1:47821` dashboard/API, 30-day retention loop, and supervises both peers.
-   - **`TimeTrackerWatchdogSvc` (`LocalSystem`, `Automatic`):** Monitors `TimeTrackerSvc` every 2 seconds via Windows SCM + health probe; restarts it immediately and logs `WATCHDOG_RESTART` if stopped without an HMAC-signed master-password shutdown token. Conversely, `TimeTrackerSvc` restarts `TimeTrackerWatchdogSvc` if killed. Both services have SCM crash recovery (`1s / 2s / 5s`) and locked service DACLs (`sc sdset`).
-   - **`timetracker.exe agent` (Interactive User Session):** Launched into the active desktop session by `TimeTrackerSvc` via `WTSQueryUserToken` + `CreateProcessAsUser` (plus Task Scheduler logon fallback) to bridge Windows Session 0 isolation. Runs `SetWinEventHook`, `GetLastInputInfo`, power/lid/lock listeners, and Windows UI Automation, posting snapshots over loopback authenticated with `X-TT-Internal-Secret`.
-2. **Portable Standalone Mode:**
-   - Runs paired hidden `daemon` and `watchdog` processes with hardened process DACLs (blocking unauthorized `Stop-Process` / Task Manager termination by standard users) and mutual ~2-second auto-respawn.
-
----
-
-## 6. Building from Source & Publishing New Releases
-
-### Build Locally
-Requires **Go 1.26+** on Windows:
 ```powershell
 go test ./...
 .\scripts\build.ps1
 ```
-This outputs `dist\TimeTracker-Portable\` with `timetracker.exe`, `install.ps1`, `uninstall.ps1`, and `README.md`.
 
-### Publish a New GitHub Release
-Tag and push a version to trigger the GitHub Actions workflow (`.github/workflows/release.yml`), which runs tests, builds `ScreenLog-Portable.zip` + `checksums.txt`, and publishes a Release automatically:
-```powershell
-git tag v1.0.1
-git push origin v1.0.1
-```
+This creates a ready-to-use portable bundle in `dist\TimeTracker-Portable\`. Pushing a version tag (for example, `v1.0.1`) automatically builds and publishes a GitHub Release via `.github/workflows/release.yml`.
+
+</details>
 
 ---
 
-## 7. Project Layout
+## Community & Policies
 
-```text
-ScreenLog/
-├── .github/workflows/release.yml      # Automated Windows binary & GitHub Release workflow
-├── cmd/
-│   ├── timetracker/main.go            # Single unified portable CLI, daemon, agent, watchdog, SCM service
-│   └── screenlog-gui/main.go          # Minimal native Windows GUI binary (-H=windowsgui)
-├── internal/
-│   ├── auth/password.go               # Argon2id PHC hashing, constant-time verify, rate limiter, HMAC shutdown tokens
-│   ├── config/config.go               # Atomic config.json & portable/ProgramData path resolution
-│   ├── gui/                           # Local-only Windows File Explorer-style native Win32 GUI & loopback API client
-│   ├── storage/
-│   │   ├── schema.sql                 # SQLite CREATE TABLE & 30-day query indexes
-│   │   └── sqlite.go                  # WAL store, crash recovery, session consolidation, 30-day purge, CSV/JSON export
-│   ├── platform/
-│   │   ├── types.go                   # Cross-platform interfaces (ActivityMonitor, BrowserTabExtractor)
-│   │   ├── win_activity_windows.go    # Win32 SetWinEventHook, polling fallback, GetLastInputInfo, power/lid/lock events
-│   │   ├── win_uia_windows.go         # Pure-Go COM IUIAutomation native browser URL & title extractor
-│   │   ├── win_shortcut_windows.go    # Pure-Go COM Desktop shortcut creator, Deny-Delete ACL lock & self-healing
-│   │   ├── win_service_windows.go     # Windows SCM services, crash recovery, restricted service DACLs
-│   │   ├── win_proc_windows.go        # Session 0 -> user session launcher, NTFS ACL & process DACL hardening
-│   │   └── stub_other.go              # Non-Windows extension stub (macOS/Linux ready)
-│   ├── tracker/engine.go              # Session consolidation, idle back-dating, native UIA browser correlation
-│   ├── ipc/
-│   │   ├── server.go                  # Loopback-only 127.0.0.1 HTTP API & dashboard auth
-│   │   └── client.go                  # Local IPC client for CLI, agent, watchdog
-│   ├── watchdog/watchdog.go           # Paired process & Windows Service self-healing supervision
-└── scripts/
-    ├── web-install.ps1                # One-line GitHub Release remote installer (no clone/Go required)
-    ├── web-update.ps1                 # One-line in-place updater (no uninstall/reinstall required)
-    ├── build.ps1                      # Builds static timetracker.exe, screenlog-gui.exe & USB portable bundle
-    ├── install.ps1                    # Hardened Windows Service + NTFS ACL + protected Desktop shortcut installer
-    └── uninstall.ps1                  # Master-password-gated uninstaller (unlocks & removes Desktop shortcut)
-```
+- **License:** [MIT License](LICENSE)
+- **Contributing:** [Contributing Guidelines](CONTRIBUTING.md)
+- **Code of Conduct:** [Code of Conduct](CODE_OF_CONDUCT.md)
+- **Security:** [Security Policy](SECURITY.md)
+- **Accessibility:** [Accessibility Statement](ACCESSIBILITY.md)
