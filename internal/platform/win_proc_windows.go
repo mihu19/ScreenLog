@@ -201,6 +201,29 @@ func runSystemIcacls(args ...string) error {
 	return nil
 }
 
+// assertNoChildReparsePoints ensures no file or subdirectory inside dir is a symlink/junction.
+func assertNoChildReparsePoints(dir string) error {
+	return filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if IsReparsePoint(p) {
+			return fmt.Errorf("refusing to harden directory containing reparse point: %s", p)
+		}
+		return nil
+	})
+}
+
+// resetChildACLs re-enables clean NTFS inheritance from the locked parent dir onto all existing
+// child files/folders (never using /inheritance:r + (OI)(CI) + /T on files, which strips file ACEs).
+func resetChildACLs(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	return runSystemIcacls(filepath.Join(dir, "*"), "/L", "/reset", "/T", "/C")
+}
+
 // VerifyAdminOnlyInstallDir validates that exePath is not a reparse point, resides under
 // Program Files, and hardens its parent directory ownership & ACLs to SYSTEM/Administrators(F), Users(RX).
 func VerifyAdminOnlyInstallDir(exePath string) error {
@@ -232,18 +255,23 @@ func VerifyAdminOnlyInstallDir(exePath string) error {
 	if !allowed {
 		return fmt.Errorf("service binary must be installed under Program Files (got %s)", abs)
 	}
+	if err := assertNoChildReparsePoints(dir); err != nil {
+		return err
+	}
 
-	// Reclaim ownership and enforce SYSTEM/Admins Full Control, Users Read+Execute (locale-independent SIDs, /L).
+	// Reclaim ownership, lock parent directory ACL (NO /T with (OI)(CI)), then reset child inheritance.
 	if err := runSystemIcacls(dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C"); err != nil {
 		return err
 	}
-	return runSystemIcacls(
+	if err := runSystemIcacls(
 		dir, "/L", "/inheritance:r",
 		"/grant:r", "*S-1-5-18:(OI)(CI)F",
 		"/grant:r", "*S-1-5-32-544:(OI)(CI)F",
 		"/grant:r", "*S-1-5-32-545:(OI)(CI)RX",
-		"/T", "/C",
-	)
+	); err != nil {
+		return err
+	}
+	return resetChildACLs(dir)
 }
 
 // LockDataDirACLs restricts a directory (and existing contents) to SYSTEM and Administrators only
@@ -261,17 +289,22 @@ func LockDataDirACLs(dir string) error {
 	if !IsElevated() {
 		return fmt.Errorf("elevation required to harden NTFS ACLs on %s", dir)
 	}
+	if err := assertNoChildReparsePoints(dir); err != nil {
+		return err
+	}
 	// Reclaim ownership first so a standard user who pre-created C:\ProgramData\TimeTracker
 	// loses implicit WRITE_DAC rights.
 	if err := runSystemIcacls(dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C"); err != nil {
 		return err
 	}
-	return runSystemIcacls(
+	if err := runSystemIcacls(
 		dir, "/L", "/inheritance:r",
 		"/grant:r", "*S-1-5-18:(OI)(CI)F",
 		"/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-		"/T", "/C",
-	)
+	); err != nil {
+		return err
+	}
+	return resetChildACLs(dir)
 }
 
 // HardenCurrentProcessDACL modifies the current process DACL to deny PROCESS_TERMINATE

@@ -61,6 +61,31 @@ function Invoke-SystemIcacls {
     }
 }
 
+function Set-HardenedDirectoryACLs {
+    param(
+        [string]$Dir,
+        [bool]$AllowUsersReadExecute
+    )
+    # Refuse any symlink/junction inside the directory tree before touching child ACLs.
+    $badLink = Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
+    if ($badLink) {
+        throw "Refusing to harden directory containing reparse point: $($badLink.FullName)"
+    }
+    Invoke-SystemIcacls @($Dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files, which strips file ACEs).
+    if ($AllowUsersReadExecute) {
+        Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX")
+    } else {
+        Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F")
+    }
+    # Reset child ACLs so all files cleanly inherit the parent folder's permissions.
+    $hasChildren = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count -gt 0
+    if ($hasChildren) {
+        Invoke-SystemIcacls @("$Dir\*", "/L", "/reset", "/T", "/C")
+    }
+}
+
 function Test-OwnedByAdminOrSystem {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return $true }
@@ -175,11 +200,9 @@ Write-Host "[1/6] Preparing & hardening directories ($InstallDir, $DataDir)..." 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
-# Reclaim NTFS ownership and lock ACLs with locale-independent SIDs and /L (no symlink following) BEFORE copying/setup.
-Invoke-SystemIcacls @($InstallDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-Invoke-SystemIcacls @($InstallDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
-Invoke-SystemIcacls @($DataDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-Invoke-SystemIcacls @($DataDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C")
+# Reclaim NTFS ownership and lock ACLs with locale-independent SIDs and /L BEFORE copying/setup.
+Set-HardenedDirectoryACLs -Dir $InstallDir -AllowUsersReadExecute $true
+Set-HardenedDirectoryACLs -Dir $DataDir -AllowUsersReadExecute $false
 
 Copy-Item -Force -LiteralPath $SourceExe -Destination (Join-Path $InstallDir "timetracker.exe")
 if (Test-Path -LiteralPath $SourceGuiExe) {
@@ -200,10 +223,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $DataDir "config.json"))) {
 }
 
 Write-Host "[3/6] Locking NTFS ACLs to prevent standard-user tampering..." -ForegroundColor Cyan
-Invoke-SystemIcacls @($InstallDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-Invoke-SystemIcacls @($InstallDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
-Invoke-SystemIcacls @($DataDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-Invoke-SystemIcacls @($DataDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C")
+Set-HardenedDirectoryACLs -Dir $InstallDir -AllowUsersReadExecute $true
+Set-HardenedDirectoryACLs -Dir $DataDir -AllowUsersReadExecute $false
 
 Write-Host "[4/6] Pinning protected ScreenLog shortcut to Public Desktop..." -ForegroundColor Cyan
 $PublicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")

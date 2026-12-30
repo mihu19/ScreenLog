@@ -44,6 +44,22 @@ function Invoke-SystemIcacls {
     }
 }
 
+function Set-HardenedInstallDirACLs {
+    param([string]$Dir)
+    $badLink = Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
+    if ($badLink) {
+        throw "Refusing to harden directory containing reparse point: $($badLink.FullName)"
+    }
+    Invoke-SystemIcacls @($Dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files, which strips file ACEs).
+    Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX")
+    $hasChildren = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count -gt 0
+    if ($hasChildren) {
+        Invoke-SystemIcacls @("$Dir\*", "/L", "/reset", "/T", "/C")
+    }
+}
+
 function New-AdminLockedTempDir {
     param([string]$Prefix)
     $base = Join-Path $env:SystemRoot "Temp"
@@ -190,6 +206,11 @@ try {
         Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
     }
 
+    # Ensure existing binaries have healthy inherited ACLs before invoking stop (recovers any broken file ACLs).
+    if (-not $PortableUserMode) {
+        Set-HardenedInstallDirACLs -Dir $TargetDir
+    }
+
     Write-Host "[2/4] Authorizing clean stop (Master Password required; data & config preserved)..." -ForegroundColor Cyan
     & $InstalledExe stop --data-dir $ActiveDataDir
     if ($LASTEXITCODE -ne 0) {
@@ -226,8 +247,7 @@ try {
 
     Write-Host "[3/4] Replacing binaries in $TargetDir..." -ForegroundColor Cyan
     if (-not $PortableUserMode) {
-        Invoke-SystemIcacls @($TargetDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-        Invoke-SystemIcacls @($TargetDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
+        Set-HardenedInstallDirACLs -Dir $TargetDir
     }
 
     foreach ($fname in @("timetracker.exe", "screenlog-gui.exe", "install.ps1", "uninstall.ps1")) {
@@ -238,8 +258,7 @@ try {
     }
 
     if (-not $PortableUserMode) {
-        Invoke-SystemIcacls @($TargetDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-        Invoke-SystemIcacls @($TargetDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
+        Set-HardenedInstallDirACLs -Dir $TargetDir
     }
 
     Write-Host "[4/4] Refreshing silent logon task and restarting ScreenLog..." -ForegroundColor Cyan
