@@ -37,6 +37,12 @@ func TestShutdownMAC(t *testing.T) {
 	if VerifyShutdownMAC("wrong-key", "stop:1700000000", sig) {
 		t.Fatal("expected invalid MAC for wrong key")
 	}
+	if VerifyShutdownMAC("", "stop:1700000000", ComputeShutdownMAC("", "stop:1700000000")) {
+		t.Fatal("VerifyShutdownMAC must reject empty secret")
+	}
+	if _, err := VerifyPassword("anything", "$argon2id$v=19$m=999999999,t=0,p=0$aaaaaaaaaaaaaaaaaaaaaa$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); err == nil {
+		t.Fatal("expected out-of-bounds PHC parameters to be rejected")
+	}
 }
 
 func TestRateLimiter(t *testing.T) {

@@ -3,6 +3,8 @@ package tracker
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +59,7 @@ type Engine struct {
 	store       *storage.Store
 	cfgMgr      *config.Manager
 	browserUIA  platform.BrowserTabExtractor
+	selfGUIPath string
 
 	startedAt      time.Time
 	paused         bool
@@ -66,6 +69,7 @@ type Engine struct {
 	lastAgentSeen  time.Time
 
 	// Short cache to avoid running UIA COM traversal on identical polls every 1.5s.
+	uiaMu        sync.Mutex
 	lastUIAHwnd  uintptr
 	lastUIATitle string
 	lastUIAAt    time.Time
@@ -74,12 +78,29 @@ type Engine struct {
 }
 
 func NewEngine(store *storage.Store, cfgMgr *config.Manager, browserUIA platform.BrowserTabExtractor) *Engine {
+	guiPath := ""
+	if exe, err := os.Executable(); err == nil {
+		if abs, err2 := filepath.Abs(exe); err2 == nil {
+			exe = abs
+		}
+		guiPath = filepath.Clean(filepath.Join(filepath.Dir(exe), "screenlog-gui.exe"))
+	}
 	return &Engine{
 		store:          store,
 		cfgMgr:         cfgMgr,
 		browserUIA:     browserUIA,
+		selfGUIPath:    guiPath,
 		startedAt:      time.Now().UTC(),
 		lastBrowserLog: make(map[string]string),
+	}
+}
+
+// SetSelfGUIPath overrides the canonical installed path of screenlog-gui.exe (primarily for tests).
+func (e *Engine) SetSelfGUIPath(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if path != "" {
+		e.selfGUIPath = filepath.Clean(path)
 	}
 }
 
@@ -153,9 +174,12 @@ func (e *Engine) Shutdown() {
 
 // HandlePowerEvent processes sleep/hibernate/lid/lock-screen transitions gracefully.
 func (e *Engine) HandlePowerEvent(ev platform.PowerEvent) {
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
+	now := time.Now().UTC()
+	if ev.Timestamp.IsZero() || ev.Timestamp.Sub(now) > 10*time.Second || now.Sub(ev.Timestamp) > 30*time.Second {
+		ev.Timestamp = now
 	}
+	ev.Details = cleanString(ev.Details, 256)
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -178,20 +202,116 @@ func (e *Engine) HandlePowerEvent(ev platform.PowerEvent) {
 	}
 }
 
+func cleanString(s string, maxRunes int) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\x00", "")
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes])
+	}
+	return s
+}
+
+func (e *Engine) isSelfGUI(win platform.WindowSnapshot) bool {
+	if !strings.EqualFold(win.ProcessName, "screenlog-gui.exe") {
+		return false
+	}
+	if win.ExecutablePath == "" || e.selfGUIPath == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(win.ExecutablePath), e.selfGUIPath)
+}
+
 // HandleSnapshot ingests a foreground window + idle observation and extracts browser URLs natively via UIA.
 func (e *Engine) HandleSnapshot(snap AgentSnapshot) {
+	serverNow := time.Now().UTC()
 	now := snap.Window.Timestamp
-	if now.IsZero() {
-		now = time.Now().UTC()
+	// Keep historical test timestamps working only if no future/absurd skew, otherwise clamp to server clock.
+	if now.IsZero() || now.Sub(serverNow) > 10*time.Second {
+		now = serverNow
+	}
+
+	if snap.IdleSeconds < 0 {
+		snap.IdleSeconds = 0
+	}
+	if snap.IdleSeconds > 86400 {
+		snap.IdleSeconds = 86400
+	}
+
+	// Sanitize string fields & enforce bounds before acquiring locks.
+	win := snap.Window
+	win.ProcessName = cleanString(strings.TrimSpace(win.ProcessName), 260)
+	win.AppName = cleanString(strings.TrimSpace(win.AppName), 128)
+	win.ExecutablePath = cleanString(strings.TrimSpace(win.ExecutablePath), 1024)
+	win.WindowTitle = cleanString(win.WindowTitle, 512)
+	win.MonitorID = cleanString(win.MonitorID, 64)
+	win.Source = cleanString(win.Source, 32)
+	snap.BrowserURL = storage.SanitizeURL(cleanString(snap.BrowserURL, 2048))
+	snap.BrowserTitle = cleanString(snap.BrowserTitle, 512)
+
+	// Strictly validate browser family against known browser allowlist (prevents unbounded map growth).
+	fam, isBrowser := platform.DetectBrowserFamily(win.ProcessName)
+	win.IsBrowser = isBrowser
+	win.BrowserFamily = fam
+
+	// Run UIA extraction & friendly app name resolution OUTSIDE Engine.mu so COM/PE I/O never stalls the engine.
+	bURL := snap.BrowserURL
+	bTitle := snap.BrowserTitle
+	isIncognito := win.IsIncognito
+	if win.IsBrowser && bURL == "" && e.browserUIA != nil && win.WindowHandle != 0 {
+		e.uiaMu.Lock()
+		if win.WindowHandle != e.lastUIAHwnd {
+			e.cachedURL = ""
+			e.cachedTitle = ""
+		}
+		if win.WindowHandle != e.lastUIAHwnd || win.WindowTitle != e.lastUIATitle || now.Sub(e.lastUIAAt) >= 2*time.Second {
+			if info, err := e.browserUIA.Extract(win.WindowHandle, win.ProcessName, win.WindowTitle); err == nil {
+				e.cachedURL = storage.SanitizeURL(cleanString(info.URL, 2048))
+				e.cachedTitle = cleanString(info.PageTitle, 512)
+				isIncognito = isIncognito || info.IsIncognito
+			}
+			e.lastUIAHwnd = win.WindowHandle
+			e.lastUIATitle = win.WindowTitle
+			e.lastUIAAt = now
+		}
+		bURL = e.cachedURL
+		bTitle = e.cachedTitle
+		e.uiaMu.Unlock()
+	}
+
+	resolvedTitle := win.WindowTitle
+	if win.IsBrowser {
+		if bTitle == "" {
+			bTitle = platform.CleanBrowserTitle(win.WindowTitle)
+		}
+		resolvedTitle = bTitle
+	}
+	resolvedAppName := win.AppName
+	if resolvedAppName == "" && win.ProcessName != "" {
+		resolvedAppName = platform.ResolveAppName(win.ProcessName, win.ExecutablePath, resolvedTitle)
 	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	e.lastAgentSeen = time.Now().UTC()
+	e.lastAgentSeen = serverNow
 
-	if e.paused || e.suspended {
+	if e.paused {
 		return
+	}
+
+	// Self-heal from spoofed/missed-resume suspension: if live user input is clearly active
+	// (IdleSeconds < 5s) with a foreground window, clear suspended and log an audit note.
+	if e.suspended {
+		if snap.IdleSeconds < 5 && win.ProcessName != "" && !strings.EqualFold(win.ProcessName, "LockApp.exe") {
+			e.suspended = false
+			_ = e.store.LogTamperEvent("SUSPEND_AUTO_CLEARED", "warning",
+				"Active user input observed while suspended; automatically resumed tracking")
+		} else {
+			return
+		}
 	}
 
 	cfg := e.cfgMgr.Get()
@@ -222,56 +342,28 @@ func (e *Engine) HandleSnapshot(snap AgentSnapshot) {
 		e.closeCurrentLocked(now)
 	}
 
-	win := snap.Window
 	if win.ProcessName == "" {
 		return
 	}
-	// Never record the ScreenLog viewer itself in app usage or sessions.
-	if strings.EqualFold(win.ProcessName, "screenlog-gui.exe") {
+	// Never record the genuine installed ScreenLog viewer itself in app usage or sessions
+	// (matched by full canonical install path, NOT basename alone, preventing rename evasion).
+	if e.isSelfGUI(win) {
 		if e.current != nil && !e.current.isIdle {
 			e.closeCurrentLocked(now)
 		}
 		return
 	}
 
-	// 2. Native OS browser tab URL & page title extraction via Windows UI Automation (zero extensions).
+	// 2. Native OS browser tab URL & page title correlation.
 	urlStr := ""
-	title := win.WindowTitle
+	title := resolvedTitle
 	source := win.Source
 	if source == "" {
 		source = "win_hook"
 	}
-	isIncognito := win.IsIncognito
 
 	if win.IsBrowser {
-		fam := win.BrowserFamily
-		if fam == "" {
-			fam, _ = platform.DetectBrowserFamily(win.ProcessName)
-		}
-
-		// Use URL/title extracted by the interactive session agent (in Service Mode) or query UIA locally (in Standalone Mode).
-		bURL := snap.BrowserURL
-		bTitle := snap.BrowserTitle
-		if bURL == "" && e.browserUIA != nil && win.WindowHandle != 0 {
-			if win.WindowHandle != e.lastUIAHwnd || win.WindowTitle != e.lastUIATitle || now.Sub(e.lastUIAAt) >= 2*time.Second {
-				if info, err := e.browserUIA.Extract(win.WindowHandle, win.ProcessName, win.WindowTitle); err == nil {
-					e.cachedURL = info.URL
-					e.cachedTitle = info.PageTitle
-					isIncognito = isIncognito || info.IsIncognito
-				}
-				e.lastUIAHwnd = win.WindowHandle
-				e.lastUIATitle = win.WindowTitle
-				e.lastUIAAt = now
-			}
-			bURL = e.cachedURL
-			bTitle = e.cachedTitle
-		}
-		if bTitle == "" {
-			bTitle = platform.CleanBrowserTitle(win.WindowTitle)
-		}
-
 		urlStr = bURL
-		title = bTitle
 		source = "uia_native"
 
 		// Record chronological browser event whenever active tab URL or title changes.
@@ -297,15 +389,11 @@ func (e *Engine) HandleSnapshot(snap AgentSnapshot) {
 		}
 	}
 
-	e.applyActiveWindowLocked(win, urlStr, title, source, isIncognito, now)
+	e.applyActiveWindowLocked(win, resolvedAppName, urlStr, title, source, isIncognito, now)
 }
 
-func (e *Engine) applyActiveWindowLocked(win platform.WindowSnapshot, urlStr, title, source string, isIncognito bool, now time.Time) {
+func (e *Engine) applyActiveWindowLocked(win platform.WindowSnapshot, appName, urlStr, title, source string, isIncognito bool, now time.Time) {
 	cfg := e.cfgMgr.Get()
-	appName := win.AppName
-	if appName == "" {
-		appName = platform.ResolveAppName(win.ProcessName, win.ExecutablePath, title)
-	}
 	if e.current != nil && !e.current.isIdle {
 		sameProc := strings.EqualFold(e.current.processName, win.ProcessName)
 		sameApp := e.current.appName == appName

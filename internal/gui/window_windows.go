@@ -593,12 +593,15 @@ func (a *explorerWindow) readSearchBox() string {
 		return ""
 	}
 	n, _, _ := procGetWindowTextLengthW.Call(a.searchEdit)
-	if n == 0 || n > 256 {
+	if n == 0 {
 		return ""
+	}
+	if n > 256 {
+		n = 256
 	}
 	buf := make([]uint16, n+1)
 	procGetWindowTextW.Call(a.searchEdit, uintptr(unsafe.Pointer(&buf[0])), n+1)
-	return syscall.UTF16ToString(buf)
+	return strings.ReplaceAll(syscall.UTF16ToString(buf), "\x00", "")
 }
 
 func (a *explorerWindow) postRefresh() {
@@ -712,7 +715,7 @@ func (a *explorerWindow) addListRow(rowIdx int, values []string) {
 	if len(values) == 0 {
 		return
 	}
-	first, _ := windows.UTF16PtrFromString(values[0])
+	first, _ := windows.UTF16PtrFromString(strings.ReplaceAll(values[0], "\x00", ""))
 	it := lvItemW{
 		Mask:    lvifText,
 		IItem:   int32(rowIdx),
@@ -721,7 +724,7 @@ func (a *explorerWindow) addListRow(rowIdx int, values []string) {
 	procSendMessageW.Call(a.listView, lvmInsertItemW, 0, uintptr(unsafe.Pointer(&it)))
 
 	for col := 1; col < len(values); col++ {
-		sub, _ := windows.UTF16PtrFromString(values[col])
+		sub, _ := windows.UTF16PtrFromString(strings.ReplaceAll(values[col], "\x00", ""))
 		subItem := lvItemW{
 			ISubItem: int32(col),
 			PszText:  sub,
@@ -807,9 +810,6 @@ func (a *explorerWindow) populateListView() {
 
 		apps := make([]AppItem, 0, len(snap.Apps))
 		for _, item := range snap.Apps {
-			if strings.EqualFold(item.ProcessName, "screenlog-gui.exe") {
-				continue
-			}
 			label := displayAppName(item.AppName, item.ProcessName)
 			if !matchesSearch(q, label, item.ProcessName, item.LastWindowTitle, FormatLocalTime(item.LastUsed)) {
 				continue
@@ -879,9 +879,6 @@ func (a *explorerWindow) populateListView() {
 		}
 	case "sessions":
 		for _, sess := range snap.Sessions {
-			if strings.EqualFold(sess.ProcessName, "screenlog-gui.exe") {
-				continue
-			}
 			ts := FormatLocalTime(sess.StartTime)
 			appLabel := displayAppName(sess.AppName, sess.ProcessName)
 			if sess.IsIdle {
@@ -991,9 +988,11 @@ func explorerWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 1
 
 	case wmGetMinMaxInfo:
-		mmi := (*minMaxInfo)(unsafe.Pointer(lParam))
-		mmi.PtMinTrackSize.X = app.s(760)
-		mmi.PtMinTrackSize.Y = app.s(460)
+		if lParam != 0 {
+			mmi := (*minMaxInfo)(unsafe.Pointer(lParam))
+			mmi.PtMinTrackSize.X = app.s(760)
+			mmi.PtMinTrackSize.Y = app.s(460)
+		}
 		return 0
 
 	case wmSize:
@@ -1144,7 +1143,7 @@ func (a *explorerWindow) drawLine(hdc uintptr, x1, y1, x2, y2 int32, col uintptr
 }
 
 func (a *explorerWindow) drawText(hdc uintptr, text string, rc winRect, font uintptr, col uintptr, flags uint32) {
-	u, _ := windows.UTF16FromString(text)
+	u, _ := windows.UTF16FromString(strings.ReplaceAll(text, "\x00", ""))
 	if len(u) <= 1 {
 		return
 	}

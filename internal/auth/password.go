@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -26,18 +28,30 @@ const (
 	saltLen             = 16
 
 	MinPasswordLength = 8
+	MaxPasswordBytes  = 1024
+
+	minArgonMemory  uint32 = 8 * 1024   // 8 MiB
+	maxArgonMemory  uint32 = 256 * 1024 // 256 MiB
+	minArgonTime    uint32 = 1
+	maxArgonTime    uint32 = 10
+	minArgonThreads uint8  = 1
+	maxArgonThreads uint8  = 8
 )
 
 var (
 	ErrInvalidHashFormat = errors.New("invalid password hash format")
 	ErrPasswordTooShort  = errors.New("master password must be at least 8 characters")
+	ErrPasswordTooLong   = errors.New("master password exceeds maximum length")
 	ErrRateLimited       = errors.New("too many failed password attempts; try again later")
 )
 
 // HashPassword generates a salted Argon2id PHC string for the given master password.
 func HashPassword(password string) (string, error) {
-	if len(password) < MinPasswordLength {
+	if utf8.RuneCountInString(password) < MinPasswordLength {
 		return "", ErrPasswordTooShort
+	}
+	if len(password) > MaxPasswordBytes {
+		return "", ErrPasswordTooLong
 	}
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -52,29 +66,58 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword compares a plaintext password against a stored Argon2id PHC hash in constant time.
 func VerifyPassword(password, encodedHash string) (bool, error) {
+	if len(password) > MaxPasswordBytes {
+		return false, nil
+	}
 	parts := strings.Split(encodedHash, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
 		return false, ErrInvalidHashFormat
 	}
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
+	if !strings.HasPrefix(parts[2], "v=") {
 		return false, ErrInvalidHashFormat
 	}
-	var memory, iterations uint32
-	var parallelism uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism); err != nil {
+	version, err := strconv.Atoi(strings.TrimPrefix(parts[2], "v="))
+	if err != nil || version != argon2.Version {
+		return false, ErrInvalidHashFormat
+	}
+
+	memory, iterations, parallelism, err := parseArgonParams(parts[3])
+	if err != nil {
 		return false, ErrInvalidHashFormat
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if err != nil || len(salt) < 16 || len(salt) > 64 {
 		return false, ErrInvalidHashFormat
 	}
 	expectedHash, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(expectedHash) < 16 || len(expectedHash) > 64 {
 		return false, ErrInvalidHashFormat
 	}
 	computed := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(expectedHash)))
 	return subtle.ConstantTimeCompare(computed, expectedHash) == 1, nil
+}
+
+func parseArgonParams(paramStr string) (uint32, uint32, uint8, error) {
+	kvs := strings.Split(paramStr, ",")
+	if len(kvs) != 3 {
+		return 0, 0, 0, ErrInvalidHashFormat
+	}
+	if !strings.HasPrefix(kvs[0], "m=") || !strings.HasPrefix(kvs[1], "t=") || !strings.HasPrefix(kvs[2], "p=") {
+		return 0, 0, 0, ErrInvalidHashFormat
+	}
+	m, err := strconv.ParseUint(strings.TrimPrefix(kvs[0], "m="), 10, 32)
+	if err != nil || uint32(m) < minArgonMemory || uint32(m) > maxArgonMemory {
+		return 0, 0, 0, ErrInvalidHashFormat
+	}
+	t, err := strconv.ParseUint(strings.TrimPrefix(kvs[1], "t="), 10, 32)
+	if err != nil || uint32(t) < minArgonTime || uint32(t) > maxArgonTime {
+		return 0, 0, 0, ErrInvalidHashFormat
+	}
+	p, err := strconv.ParseUint(strings.TrimPrefix(kvs[2], "p="), 10, 8)
+	if err != nil || uint8(p) < minArgonThreads || uint8(p) > maxArgonThreads {
+		return 0, 0, 0, ErrInvalidHashFormat
+	}
+	return uint32(m), uint32(t), uint8(p), nil
 }
 
 // GenerateRandomHex creates a cryptographically secure random hex token of nBytes entropy.
@@ -86,7 +129,7 @@ func GenerateRandomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// ComputeShutdownMAC signs a shutdown authorization payload using the per-install secret.
+// ComputeShutdownMAC signs a shutdown authorization payload using the per-install shutdown key.
 func ComputeShutdownMAC(secret, payload string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(payload))
@@ -95,8 +138,17 @@ func ComputeShutdownMAC(secret, payload string) string {
 
 // VerifyShutdownMAC checks a shutdown token signature in constant time.
 func VerifyShutdownMAC(secret, payload, sigHex string) bool {
-	expected := ComputeShutdownMAC(secret, payload)
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(sigHex)) == 1
+	if len(secret) == 0 || len(payload) == 0 || len(sigHex) == 0 {
+		return false
+	}
+	provided, err := hex.DecodeString(sigHex)
+	if err != nil || len(provided) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	expected := mac.Sum(nil)
+	return hmac.Equal(expected, provided)
 }
 
 // ConstantTimeTokenEqual compares two secret tokens safely.
@@ -107,23 +159,66 @@ func ConstantTimeTokenEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// RateLimiter prevents brute-force password attacks with exponential backoff after failures.
+// RateLimitPersistence persists failed-attempt lockout state across restarts and CLI/API boundaries.
+type RateLimitPersistence interface {
+	LoadRateLimit() (failures int, lockedUntil time.Time)
+	SaveRateLimit(failures int, lockedUntil time.Time)
+}
+
+// RateLimiter prevents brute-force password attacks with exponential backoff after failures,
+// serializing Argon2id verifications to prevent concurrent OOM DoS and TOCTOU burst bypasses.
 type RateLimiter struct {
 	mu           sync.Mutex
+	sem          chan struct{}
 	failures     int
 	lockedUntil  time.Time
 	maxFreeTries int
+	store        RateLimitPersistence
 }
 
 func NewRateLimiter() *RateLimiter {
-	return &RateLimiter{maxFreeTries: 5}
+	return &RateLimiter{
+		sem:          make(chan struct{}, 1),
+		maxFreeTries: 5,
+	}
+}
+
+// NewPersistentRateLimiter creates a RateLimiter backed by durable storage (e.g. SQLite app_meta).
+func NewPersistentRateLimiter(store RateLimitPersistence) *RateLimiter {
+	r := NewRateLimiter()
+	r.store = store
+	if store != nil {
+		r.failures, r.lockedUntil = store.LoadRateLimit()
+	}
+	return r
+}
+
+func (r *RateLimiter) syncFromStoreLocked() {
+	if r.store == nil {
+		return
+	}
+	f, until := r.store.LoadRateLimit()
+	if f > r.failures || until.After(r.lockedUntil) {
+		r.failures = f
+		r.lockedUntil = until
+	}
+}
+
+func (r *RateLimiter) persistLocked() {
+	if r.store != nil {
+		r.store.SaveRateLimit(r.failures, r.lockedUntil)
+	}
 }
 
 func (r *RateLimiter) Check() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.syncFromStoreLocked()
 	if time.Now().Before(r.lockedUntil) {
 		remaining := time.Until(r.lockedUntil).Round(time.Second)
+		if remaining < time.Second {
+			remaining = time.Second
+		}
 		return fmt.Errorf("%w (%s remaining)", ErrRateLimited, remaining)
 	}
 	return nil
@@ -132,6 +227,7 @@ func (r *RateLimiter) Check() error {
 func (r *RateLimiter) RecordFailure() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.syncFromStoreLocked()
 	r.failures++
 	if r.failures >= r.maxFreeTries {
 		exp := r.failures - r.maxFreeTries
@@ -141,6 +237,7 @@ func (r *RateLimiter) RecordFailure() {
 		lockDuration := time.Duration(5<<exp) * time.Second // 5s, 10s, 20s ... up to 320s
 		r.lockedUntil = time.Now().Add(lockDuration)
 	}
+	r.persistLocked()
 }
 
 func (r *RateLimiter) RecordSuccess() {
@@ -148,67 +245,30 @@ func (r *RateLimiter) RecordSuccess() {
 	defer r.mu.Unlock()
 	r.failures = 0
 	r.lockedUntil = time.Time{}
+	r.persistLocked()
 }
 
-// SessionStore manages authenticated dashboard sessions in memory.
-type SessionStore struct {
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	ttl      time.Duration
-}
-
-func NewSessionStore(ttl time.Duration) *SessionStore {
-	return &SessionStore{
-		sessions: make(map[string]time.Time),
-		ttl:      ttl,
+// Verify atomically gates a password verification attempt behind a non-blocking single-slot
+// semaphore (preventing concurrent Argon2id OOM DoS and TOCTOU bursts) and updates backoff state.
+func (r *RateLimiter) Verify(verifyFn func() (bool, error)) (bool, error) {
+	select {
+	case r.sem <- struct{}{}:
+		defer func() { <-r.sem }()
+	default:
+		return false, fmt.Errorf("%w (verification in progress)", ErrRateLimited)
 	}
-}
 
-func (s *SessionStore) Create() (string, error) {
-	tok, err := GenerateRandomHex(32)
+	if err := r.Check(); err != nil {
+		return false, err
+	}
+	ok, err := verifyFn()
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneLocked()
-	s.sessions[tok] = time.Now().Add(s.ttl)
-	return tok, nil
-}
-
-func (s *SessionStore) Validate(tok string) bool {
-	if tok == "" {
-		return false
+	if !ok {
+		r.RecordFailure()
+		return false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	exp, ok := s.sessions[tok]
-	if !ok || time.Now().After(exp) {
-		delete(s.sessions, tok)
-		return false
-	}
-	// Sliding expiration while actively browsing dashboard.
-	s.sessions[tok] = time.Now().Add(s.ttl)
-	return true
-}
-
-func (s *SessionStore) Revoke(tok string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, tok)
-}
-
-func (s *SessionStore) RevokeAll() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sessions = make(map[string]time.Time)
-}
-
-func (s *SessionStore) pruneLocked() {
-	now := time.Now()
-	for k, exp := range s.sessions {
-		if now.After(exp) {
-			delete(s.sessions, k)
-		}
-	}
+	r.RecordSuccess()
+	return true, nil
 }

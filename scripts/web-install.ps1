@@ -3,8 +3,9 @@
 .SYNOPSIS
     One-line remote installer for ScreenLog (no Git or Go required).
 .DESCRIPTION
-    Downloads the latest prebuilt ScreenLog-Portable.zip from GitHub Releases,
-    verifies its SHA-256 checksum, extracts it, and runs install.ps1.
+    Downloads the latest prebuilt ScreenLog-Portable.zip from GitHub Releases into an ACL-hardened
+    staging folder, strictly verifies its SHA-256 checksum, extracts allowlisted files safely,
+    and runs install.ps1.
 .EXAMPLE
     # Hardened Windows Service Mode (run in Administrator PowerShell):
     irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1 | iex
@@ -25,12 +26,74 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function New-AdminLockedTempDir {
+    param([string]$Prefix)
+    $base = Join-Path $env:SystemRoot "Temp"
+    $path = Join-Path $base ($Prefix + [Guid]::NewGuid().ToString("N"))
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+    $admSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $sec.SetOwner($admSid)
+    $inh = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, $full, $inh, $prop, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, $full, $inh, $prop, $allow)))
+    [void][System.IO.Directory]::CreateDirectory($path, $sec)
+    return $path
+}
+
+function Expand-ScreenLogZipSafe {
+    param([string]$ZipPath, [string]$DestDir)
+    $allowed = @("timetracker.exe", "screenlog-gui.exe", "install.ps1", "uninstall.ps1", "readme.md")
+    $destFull = [IO.Path]::GetFullPath($DestDir).TrimEnd('\') + '\'
+    $maxBytes = 100MB
+    $totalBytes = [int64]0
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            if ($entry.FullName -match '[/\\]' -or $entry.FullName.Contains("..")) {
+                throw "Refusing unexpected nested or traversal ZIP entry: $($entry.FullName)"
+            }
+            if ($allowed -notcontains $entry.Name.ToLowerInvariant()) {
+                throw "Refusing unexpected file inside archive: $($entry.Name)"
+            }
+            $totalBytes += $entry.Length
+            if ($totalBytes -gt $maxBytes) {
+                throw "Archive exceeds maximum safe uncompressed size ($maxBytes bytes)."
+            }
+            $targetPath = [IO.Path]::GetFullPath((Join-Path $DestDir $entry.Name))
+            if (-not $targetPath.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "ZIP entry resolves outside destination directory: $($entry.FullName)"
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw "Invalid Repo parameter: $Repo"
+}
+if ($Version -ne "latest" -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$') {
+    throw "Invalid Version parameter: $Version"
+}
+if ($BindAddr -notmatch '^(127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})$' -or [int]$Matches[2] -gt 65535) {
+    throw "Invalid loopback BindAddr: $BindAddr"
 }
 
 if (-not $PortableUserMode -and -not (Test-IsAdmin)) {
@@ -52,8 +115,13 @@ if ($Version -eq "latest") {
 $ZipUrl = "$BaseUrl/ScreenLog-Portable.zip"
 $ChecksumUrl = "$BaseUrl/checksums.txt"
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ScreenLog-Setup-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+if ($PortableUserMode) {
+    $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ScreenLog-Setup-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+} else {
+    # Stage exclusively inside an admin-locked SystemRoot\Temp folder to eliminate user-%TEMP% TOCTOU LPE.
+    $TempDir = New-AdminLockedTempDir -Prefix "ScreenLog-Setup-"
+}
 
 try {
     $ZipPath = Join-Path $TempDir "ScreenLog-Portable.zip"
@@ -66,21 +134,17 @@ try {
 
     if (-not $SkipChecksum) {
         $ChecksumPath = Join-Path $TempDir "checksums.txt"
-        try {
-            Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
-            $ExpectedLine = Get-Content $ChecksumPath | Where-Object { $_ -match "ScreenLog-Portable\.zip$" } | Select-Object -First 1
-            if ($ExpectedLine) {
-                $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLower()
-                $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
-                if ($ActualHash -ne $ExpectedHash) {
-                    throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
-                }
-                Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
-            }
-        } catch {
-            if ($_.Exception.Message -like "SHA-256 checksum mismatch*") { throw }
-            Write-Warning "Could not verify checksums.txt ($($_.Exception.Message)); continuing."
+        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
+        $ExpectedLine = Get-Content -LiteralPath $ChecksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
+        if (-not $ExpectedLine) {
+            throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Aborting install."
         }
+        $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLowerInvariant()
+        $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
+        }
+        Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
     }
 
     if ($PortableUserMode) {
@@ -89,30 +153,27 @@ try {
         New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
     } else {
         $ExtractDir = Join-Path $TempDir "bundle"
-        Write-Host "[2/3] Extracting installer bundle..." -ForegroundColor Cyan
+        Write-Host "[2/3] Extracting verified installer bundle..." -ForegroundColor Cyan
         New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
     }
 
-    Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
-    Get-ChildItem -Path $ExtractDir -File | Unblock-File -ErrorAction SilentlyContinue
+    Expand-ScreenLogZipSafe -ZipPath $ZipPath -DestDir $ExtractDir
+    Get-ChildItem -LiteralPath $ExtractDir -File | Unblock-File -ErrorAction SilentlyContinue
 
     $InstallScript = Join-Path $ExtractDir "install.ps1"
-    if (-not (Test-Path $InstallScript)) {
+    if (-not (Test-Path -LiteralPath $InstallScript)) {
         throw "install.ps1 not found inside ScreenLog-Portable.zip."
     }
 
     Write-Host "[3/3] Running installer..." -ForegroundColor Cyan
-    $ArgsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallScript, "-BindAddr", $BindAddr)
+    $InstallParams = @{ BindAddr = $BindAddr }
     if ($PortableUserMode) {
-        $ArgsList += "-PortableUserMode"
+        $InstallParams["PortableUserMode"] = $true
     } else {
-        $ArgsList += @("-InstallDir", $InstallDir, "-DataDir", $DataDir)
+        $InstallParams["InstallDir"] = $InstallDir
+        $InstallParams["DataDir"] = $DataDir
     }
-
-    & powershell.exe @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "Installer exited with code $LASTEXITCODE."
-    }
+    & $InstallScript @InstallParams
 
     if ($PortableUserMode) {
         Write-Host ""
@@ -122,7 +183,7 @@ try {
     }
 }
 finally {
-    if (Test-Path $TempDir) {
-        Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

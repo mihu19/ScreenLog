@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
+	"time"
 )
 
 const (
@@ -22,7 +25,9 @@ const (
 )
 
 var (
-	ErrNotConfigured = errors.New("master password is not configured; run 'timetracker setup' first")
+	ErrNotConfigured    = errors.New("master password is not configured; run 'timetracker setup' first")
+	ErrInvalidBindAddr  = errors.New("bind address must be a valid loopback host:port (127.0.0.1, localhost, or ::1)")
+	ErrMissingSecret    = errors.New("configuration is missing internal_secret")
 )
 
 // Config holds the non-plaintext protected configuration for TimeTracker.
@@ -31,6 +36,7 @@ type Config struct {
 	Version              int    `json:"version"`
 	MasterPasswordHash   string `json:"master_password_hash"`
 	InternalSecret       string `json:"internal_secret"`
+	ShutdownSigningKey   string `json:"shutdown_signing_key,omitempty"`
 	BindAddr             string `json:"bind_addr"`
 	DataDir              string `json:"data_dir"`
 	DBPath               string `json:"db_path"`
@@ -41,11 +47,51 @@ type Config struct {
 	ServiceMode          bool   `json:"service_mode"`
 }
 
-// Manager provides thread-safe access and atomic persistence for Config.
+// EffectiveShutdownKey returns the dedicated shutdown signing key (never exposed to the
+// unprivileged desktop agent), falling back to InternalSecret only for pre-upgrade configs.
+func (c Config) EffectiveShutdownKey() string {
+	if c.ShutdownSigningKey != "" {
+		return c.ShutdownSigningKey
+	}
+	return c.InternalSecret
+}
+
+// ValidateLoopbackBindAddr ensures addr is a valid loopback host:port.
+func ValidateLoopbackBindAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ErrInvalidBindAddr
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return ErrInvalidBindAddr
+	}
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return ErrInvalidBindAddr
+	}
+	return nil
+}
+
+// Manager provides thread-safe access, disk reload detection, and atomic persistence for Config.
 type Manager struct {
-	mu   sync.RWMutex
-	path string
-	cfg  Config
+	mu      sync.RWMutex
+	path    string
+	dataDir string
+	cfg     Config
+	modTime time.Time
+	size    int64
+}
+
+// ServiceDataDir returns the fixed Windows Service data directory (%ProgramData%\TimeTracker),
+// intentionally ignoring user-controlled environment variables like TIMETRACKER_DATA_DIR.
+func ServiceDataDir() string {
+	if runtime.GOOS == "windows" {
+		if progData := os.Getenv("ProgramData"); progData != "" {
+			return filepath.Join(progData, "TimeTracker")
+		}
+		return `C:\ProgramData\TimeTracker`
+	}
+	return "./data"
 }
 
 // DefaultDataDir determines the appropriate data directory.
@@ -114,31 +160,33 @@ func HeartbeatPath(dataDir, role string) string {
 	return filepath.Join(dataDir, fmt.Sprintf(".hb_%s.json", role))
 }
 
-// Load reads config.json from dataDir and returns a Manager.
-func Load(dataDir string) (*Manager, error) {
-	if dataDir == "" {
-		dataDir = DefaultDataDir()
+func readConfigFile(cfgPath, dataDir string) (Config, time.Time, int64, error) {
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Config{}, time.Time{}, 0, ErrNotConfigured
+		}
+		return Config{}, time.Time{}, 0, fmt.Errorf("stat config %s: %w", cfgPath, err)
 	}
-	cfgPath := ConfigPath(dataDir)
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, ErrNotConfigured
+			return Config{}, time.Time{}, 0, ErrNotConfigured
 		}
-		return nil, fmt.Errorf("read config %s: %w", cfgPath, err)
+		return Config{}, time.Time{}, 0, fmt.Errorf("read config %s: %w", cfgPath, err)
 	}
 	cfg := DefaultConfig(dataDir)
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", cfgPath, err)
+		return Config{}, time.Time{}, 0, fmt.Errorf("parse config %s: %w", cfgPath, err)
 	}
 	if cfg.MasterPasswordHash == "" {
-		return nil, ErrNotConfigured
+		return Config{}, time.Time{}, 0, ErrNotConfigured
 	}
 	cfg.DataDir = dataDir
 	if cfg.DBPath == "" {
 		cfg.DBPath = filepath.Join(dataDir, "activity.db")
 	}
-	if cfg.BindAddr == "" {
+	if ValidateLoopbackBindAddr(cfg.BindAddr) != nil {
 		cfg.BindAddr = DefaultBindAddr
 	}
 	if cfg.PollIntervalMs < 500 {
@@ -153,7 +201,26 @@ func Load(dataDir string) (*Manager, error) {
 	if cfg.CheckpointSeconds < 5 {
 		cfg.CheckpointSeconds = DefaultCheckpointSec
 	}
-	return &Manager{path: cfgPath, cfg: cfg}, nil
+	return cfg, fi.ModTime(), fi.Size(), nil
+}
+
+// Load reads config.json from dataDir and returns a Manager.
+func Load(dataDir string) (*Manager, error) {
+	if dataDir == "" {
+		dataDir = DefaultDataDir()
+	}
+	cfgPath := ConfigPath(dataDir)
+	cfg, modTime, size, err := readConfigFile(cfgPath, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{
+		path:    cfgPath,
+		dataDir: dataDir,
+		cfg:     cfg,
+		modTime: modTime,
+		size:    size,
+	}, nil
 }
 
 // SaveNew writes an initial Config atomically with restrictive permissions.
@@ -164,12 +231,19 @@ func SaveNew(cfg Config) (*Manager, error) {
 	if cfg.DBPath == "" {
 		cfg.DBPath = filepath.Join(cfg.DataDir, "activity.db")
 	}
+	if cfg.BindAddr == "" {
+		cfg.BindAddr = DefaultBindAddr
+	}
+	if err := ValidateLoopbackBindAddr(cfg.BindAddr); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	m := &Manager{
-		path: ConfigPath(cfg.DataDir),
-		cfg:  cfg,
+		path:    ConfigPath(cfg.DataDir),
+		dataDir: cfg.DataDir,
+		cfg:     cfg,
 	}
 	if err := m.saveLocked(); err != nil {
 		return nil, err
@@ -177,17 +251,46 @@ func SaveNew(cfg Config) (*Manager, error) {
 	return m, nil
 }
 
+func (m *Manager) reloadIfChangedLocked() {
+	fi, err := os.Stat(m.path)
+	if err != nil {
+		return
+	}
+	if !fi.ModTime().Equal(m.modTime) || fi.Size() != m.size {
+		if cfg, modTime, size, err := readConfigFile(m.path, m.dataDir); err == nil {
+			m.cfg = cfg
+			m.modTime = modTime
+			m.size = size
+		}
+	}
+}
+
 func (m *Manager) Get() Config {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	fi, err := os.Stat(m.path)
+	changed := err == nil && (!fi.ModTime().Equal(m.modTime) || fi.Size() != m.size)
+	if !changed {
+		cfg := m.cfg
+		m.mu.RUnlock()
+		return cfg
+	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reloadIfChangedLocked()
 	return m.cfg
 }
 
 func (m *Manager) Update(fn func(*Config) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reloadIfChangedLocked()
 	next := m.cfg
 	if err := fn(&next); err != nil {
+		return err
+	}
+	if err := ValidateLoopbackBindAddr(next.BindAddr); err != nil {
 		return err
 	}
 	m.cfg = next
@@ -210,11 +313,15 @@ func (m *Manager) saveLocked() error {
 			return fmt.Errorf("replace config: %w", err2)
 		}
 	}
+	if fi, err := os.Stat(m.path); err == nil {
+		m.modTime = fi.ModTime()
+		m.size = fi.Size()
+	}
 	return nil
 }
 
-// AgentConfig contains only the non-sensitive loopback parameters needed by the
-// interactive desktop session agent (no password hash or SQLite path).
+// AgentConfig contains ONLY the low-privilege loopback parameters needed by the
+// interactive desktop session agent (never MasterPasswordHash or ShutdownSigningKey).
 type AgentConfig struct {
 	BindAddr       string `json:"bind_addr"`
 	InternalSecret string `json:"internal_secret"`
@@ -236,7 +343,7 @@ func WriteAgentConfig(exeDir string, cfg Config) error {
 		InternalSecret: cfg.InternalSecret,
 		PollIntervalMs: cfg.PollIntervalMs,
 	}
-	if ac.BindAddr == "" {
+	if ValidateLoopbackBindAddr(ac.BindAddr) != nil {
 		ac.BindAddr = DefaultBindAddr
 	}
 	if ac.PollIntervalMs < 500 {
@@ -268,7 +375,7 @@ func LoadAgentConfig(exeDir, dataDir string) (AgentConfig, error) {
 		if b, err := os.ReadFile(AgentConfigPath(exeDir)); err == nil {
 			var ac AgentConfig
 			if err := json.Unmarshal(b, &ac); err == nil && ac.InternalSecret != "" {
-				if ac.BindAddr == "" {
+				if ValidateLoopbackBindAddr(ac.BindAddr) != nil {
 					ac.BindAddr = DefaultBindAddr
 				}
 				if ac.PollIntervalMs < 500 {

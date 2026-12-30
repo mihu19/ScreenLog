@@ -20,12 +20,16 @@ func IsWindowsService() bool {
 }
 
 type serviceHandler struct {
-	run               func(ctx context.Context) error
-	canStop           func() bool
+	run     func(ctx context.Context) error
+	canStop func() bool
+	onPower func(PowerEvent)
 }
 
 func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown
+	accepted := svc.AcceptStop | svc.AcceptShutdown
+	if h.onPower != nil {
+		accepted |= svc.AcceptPowerEvent | svc.AcceptSessionChange
+	}
 	s <- svc.Status{State: svc.StartPending}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -49,6 +53,28 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 			switch c.Cmd {
 			case svc.Interrogate:
 				s <- c.CurrentStatus
+			case svc.PowerEvent:
+				if h.onPower != nil {
+					now := time.Now().UTC()
+					switch c.EventType {
+					case pbtApmSuspend:
+						h.onPower(PowerEvent{Timestamp: now, Type: PowerSuspend, Details: "SCM OS entering sleep/hibernate"})
+					case pbtApmResumeSuspend, pbtApmResumeAutomatic:
+						h.onPower(PowerEvent{Timestamp: now, Type: PowerResume, Details: "SCM OS resumed from sleep/hibernate"})
+					}
+				}
+			case svc.SessionChange:
+				if h.onPower != nil {
+					now := time.Now().UTC()
+					switch c.EventType {
+					case wtsSessionLock:
+						h.onPower(PowerEvent{Timestamp: now, Type: PowerSessionLock, Details: "SCM workstation locked"})
+					case wtsSessionUnlock:
+						h.onPower(PowerEvent{Timestamp: now, Type: PowerSessionUnlock, Details: "SCM workstation unlocked"})
+					case wtsSessionLogoff:
+						h.onPower(PowerEvent{Timestamp: now, Type: PowerSessionLogoff, Details: "SCM user session logoff"})
+					}
+				}
 			case svc.Shutdown:
 				// Always allow OS shutdown cleanly so sessions flush before power-off.
 				cancel()
@@ -79,10 +105,36 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 
 // RunAsWindowsService executes run inside the Windows SCM lifecycle.
 func RunAsWindowsService(serviceName string, run func(ctx context.Context) error, canStop func() bool) error {
-	return svc.Run(serviceName, &serviceHandler{run: run, canStop: canStop})
+	return RunAsWindowsServiceWithEvents(serviceName, run, canStop, nil)
 }
 
-// InstallWindowsService registers an Automatic LocalSystem service with crash recovery actions.
+// RunAsWindowsServiceWithEvents executes run inside the Windows SCM lifecycle and routes
+// kernel-originated SCM power/session notifications to onPower.
+func RunAsWindowsServiceWithEvents(serviceName string, run func(ctx context.Context) error, canStop func() bool, onPower func(PowerEvent)) error {
+	return svc.Run(serviceName, &serviceHandler{run: run, canStop: canStop, onPower: onPower})
+}
+
+func applyServiceHardening(s *mgr.Service, name string) error {
+	// Configure automatic crash recovery: restart after 1s, 2s, 5s.
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 1 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+	}, 86400); err != nil {
+		return fmt.Errorf("set recovery actions for %s: %w", name, err)
+	}
+
+	// Harden service DACL (protected) using absolute System32\sc.exe:
+	// SY=Full, BA=Full, AU=QueryStatus/QueryConfig/Enumerate only (no Stop/Pause/UserControl).
+	sdCmd := exec.Command(systemToolPath("sc.exe"), "sdset", name, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLO;;;AU)")
+	sdCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := sdCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("harden service DACL for %s: %w (%s)", name, err, string(out))
+	}
+	return nil
+}
+
+// InstallWindowsService registers (or updates & re-hardens) an Automatic LocalSystem service.
 func InstallWindowsService(name, displayName, desc, exePath string, args ...string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -90,9 +142,20 @@ func InstallWindowsService(name, displayName, desc, exePath string, args ...stri
 	}
 	defer m.Disconnect()
 
+	cfg := mgr.Config{
+		DisplayName:      displayName,
+		Description:      desc,
+		StartType:        mgr.StartAutomatic,
+		ServiceStartName: "LocalSystem",
+		BinaryPathName:   buildEscapedCommandLine(exePath, args),
+	}
+
 	if existing, err := m.OpenService(name); err == nil {
-		_ = existing.Close()
-		return nil // Already installed
+		defer existing.Close()
+		if err := existing.UpdateConfig(cfg); err != nil {
+			return fmt.Errorf("update existing service %s: %w", name, err)
+		}
+		return applyServiceHardening(existing, name)
 	}
 
 	s, err := m.CreateService(name, exePath, mgr.Config{
@@ -106,20 +169,7 @@ func InstallWindowsService(name, displayName, desc, exePath string, args ...stri
 	}
 	defer s.Close()
 
-	// Configure automatic crash recovery: restart after 1s, 2s, 5s.
-	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
-		{Type: mgr.ServiceRestart, Delay: 1 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
-	}, 86400)
-
-	// Harden service DACL so non-admin users cannot stop/pause/modify/delete the service.
-	// SY=Full, BA=Full, AU=QueryStatus/Interrogate only (CCLCSWLOCRRC).
-	sdCmd := exec.Command("sc.exe", "sdset", name, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)")
-	sdCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = sdCmd.Run()
-
-	return nil
+	return applyServiceHardening(s, name)
 }
 
 // StartWindowsService starts a registered Windows service if it is not already running.
@@ -139,6 +189,32 @@ func StartWindowsService(name string) error {
 	st, err := s.Query()
 	if err == nil && (st.State == svc.Running || st.State == svc.StartPending) {
 		return nil
+	}
+	return s.Start()
+}
+
+// RestartWindowsService stops and restarts a Windows service (used by watchdog on health-check failure).
+func RestartWindowsService(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(name)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	_, _ = s.Control(svc.Stop)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err != nil || st.State == svc.Stopped {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
 	return s.Start()
 }

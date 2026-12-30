@@ -11,15 +11,26 @@ on:
         required: true
         default: "v1.0.0"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build-and-release:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -28,7 +39,7 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        run: go test ./...
+        run: go test -count=1 ./...
 
       - name: Build portable bundle
         shell: pwsh
@@ -50,6 +61,25 @@ jobs:
               "$hash  $f"
           }
           [System.IO.File]::WriteAllLines((Resolve-Path "release").Path + "\checksums.txt", $lines)
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenlog-release
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: screenlog-release
+          path: release
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

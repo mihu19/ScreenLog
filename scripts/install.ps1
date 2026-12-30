@@ -13,11 +13,59 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$IcaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-ValidLoopbackBindAddr {
+    param([string]$Addr)
+    if ($Addr -notmatch '^(127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})$') {
+        throw "BindAddr must be a valid loopback host:port (got '$Addr')."
+    }
+    $port = [int]$Matches[2]
+    if ($port -lt 1 -or $port -gt 65535) {
+        throw "BindAddr port out of range: $port"
+    }
+}
+
+function Assert-SafeDirectoryPath {
+    param([string]$Path, [string]$Label)
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path.Contains('"')) {
+        throw "$Label contains invalid characters: $Path"
+    }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $cur = $full
+    while ($cur.Length -gt 3) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to operate on symlink/junction in ${Label}: $cur"
+            }
+        }
+        $parent = Split-Path -Path $cur -Parent
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    return $full
+}
+
+function Invoke-SystemIcacls {
+    param([string[]]$ArgsList)
+    $out = & $IcaclsExe @ArgsList 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE): $($out -join ' ')"
+    }
+}
+
+function Test-OwnedByAdminOrSystem {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    return ($ownerSid -eq "S-1-5-18" -or $ownerSid -eq "S-1-5-32-544")
 }
 
 function New-ProtectedDesktopShortcut {
@@ -28,14 +76,16 @@ function New-ProtectedDesktopShortcut {
         [bool]$ServiceMode
     )
 
-    if (Test-Path $ShortcutPath) {
-        & icacls $ShortcutPath /remove:d "Users" 2>$null | Out-Null
-        if ($env:USERNAME) {
-            & icacls $ShortcutPath /remove:d "$env:USERDOMAIN\$env:USERNAME" 2>$null | Out-Null
-            & icacls $ShortcutPath /remove:d "$env:USERNAME" 2>$null | Out-Null
+    if (Test-Path -LiteralPath $ShortcutPath) {
+        $item = Get-Item -LiteralPath $ShortcutPath -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to follow reparse point at desktop shortcut: $ShortcutPath"
         }
-        & icacls $ShortcutPath /reset 2>$null | Out-Null
-        Set-ItemProperty -Path $ShortcutPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+        & $IcaclsExe $ShortcutPath /L /remove:d "*S-1-5-32-545" 2>$null | Out-Null
+        $userSid = "*" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & $IcaclsExe $ShortcutPath /L /remove:d $userSid 2>$null | Out-Null
+        & $IcaclsExe $ShortcutPath /L /reset 2>$null | Out-Null
+        Set-ItemProperty -LiteralPath $ShortcutPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     }
 
     $Wsh = New-Object -ComObject WScript.Shell
@@ -44,42 +94,48 @@ function New-ProtectedDesktopShortcut {
     $Sc.Arguments = $Arguments
     $Sc.WorkingDirectory = Split-Path $TargetExe -Parent
     $Sc.Description = "ScreenLog - Local Activity Monitor"
-    $Sc.IconLocation = "$env:SystemRoot\System32\timedate.cpl,0"
+    $Sc.IconLocation = (Join-Path $env:SystemRoot "System32\timedate.cpl") + ",0"
     $Sc.Save()
 
-    Set-ItemProperty -Path $ShortcutPath -Name IsReadOnly -Value $true -ErrorAction SilentlyContinue
+    Set-ItemProperty -LiteralPath $ShortcutPath -Name IsReadOnly -Value $true -ErrorAction SilentlyContinue
     if ($ServiceMode) {
-        & icacls $ShortcutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(RX)" | Out-Null
+        Invoke-SystemIcacls @($ShortcutPath, "/L", "/setowner", "*S-1-5-32-544")
+        Invoke-SystemIcacls @($ShortcutPath, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)", "/grant:r", "*S-1-5-32-545:(RX)")
     } else {
-        $Acct = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
-        & icacls $ShortcutPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "${Acct}:(RX)" | Out-Null
+        $userSid = "*" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Invoke-SystemIcacls @($ShortcutPath, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)", "/grant:r", "${userSid}:(RX)")
     }
 }
 
+Assert-ValidLoopbackBindAddr -Addr $BindAddr
+
 $SourceRoot = $PSScriptRoot
 $SourceExe = Join-Path $SourceRoot "timetracker.exe"
-if (-not (Test-Path $SourceExe)) {
-    $Candidate = Join-Path (Split-Path $PSScriptRoot -Parent) "dist\TimeTracker-Portable\timetracker.exe"
-    if (Test-Path $Candidate) {
-        $SourceExe = $Candidate
-        $SourceRoot = Split-Path $Candidate -Parent
-    } else {
+if (-not (Test-Path -LiteralPath $SourceExe)) {
+    if ($PortableUserMode) {
+        $Candidate = Join-Path (Split-Path $PSScriptRoot -Parent) "dist\TimeTracker-Portable\timetracker.exe"
+        if (Test-Path -LiteralPath $Candidate) {
+            $SourceExe = $Candidate
+            $SourceRoot = Split-Path $Candidate -Parent
+        }
+    }
+    if (-not (Test-Path -LiteralPath $SourceExe)) {
         throw "timetracker.exe not found next to install.ps1. Run scripts\build.ps1 first."
     }
 }
 $SourceGuiExe = Join-Path $SourceRoot "screenlog-gui.exe"
 
 if ($PortableUserMode) {
-    $LocalData = Join-Path $SourceRoot "data"
+    $LocalData = Assert-SafeDirectoryPath -Path (Join-Path $SourceRoot "data") -Label "Portable DataDir"
     Write-Host "Installing ScreenLog in Portable User Mode ($SourceRoot)..." -ForegroundColor Cyan
 
-    if (-not (Test-Path (Join-Path $LocalData "config.json"))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $LocalData "config.json"))) {
         & $SourceExe setup --data-dir $LocalData --bind $BindAddr
         if ($LASTEXITCODE -ne 0) { throw "Master password setup failed." }
     }
 
     $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    if (Test-Path $SourceGuiExe) {
+    if (Test-Path -LiteralPath $SourceGuiExe) {
         $CmdVal = "`"$SourceGuiExe`" --start --data-dir `"$LocalData`""
     } else {
         $CmdVal = "`"$SourceExe`" start --data-dir `"$LocalData`""
@@ -88,7 +144,7 @@ if ($PortableUserMode) {
 
     $DesktopPath = [Environment]::GetFolderPath("Desktop")
     $ShortcutPath = Join-Path $DesktopPath "ScreenLog.lnk"
-    if (Test-Path $SourceGuiExe) {
+    if (Test-Path -LiteralPath $SourceGuiExe) {
         New-ProtectedDesktopShortcut -ShortcutPath $ShortcutPath -TargetExe $SourceGuiExe -Arguments "--bind $BindAddr" -ServiceMode $false
     } else {
         New-ProtectedDesktopShortcut -ShortcutPath $ShortcutPath -TargetExe $SourceExe -Arguments "gui --bind $BindAddr" -ServiceMode $false
@@ -106,28 +162,37 @@ if (-not (Test-IsAdmin)) {
     throw "Hardened Windows Service installation requires an Administrator PowerShell window (or pass -PortableUserMode)."
 }
 
-Write-Host "[1/6] Copying ScreenLog binaries to $InstallDir..." -ForegroundColor Cyan
+$InstallDir = Assert-SafeDirectoryPath -Path $InstallDir -Label "InstallDir"
+$DataDir = Assert-SafeDirectoryPath -Path $DataDir -Label "DataDir"
+
+# Refuse pre-seeded config.json inside a non-admin-owned DataDir (blocks pre-creation hijack).
+$ExistingCfg = Join-Path $DataDir "config.json"
+if ((Test-Path -LiteralPath $ExistingCfg) -and (-not (Test-OwnedByAdminOrSystem -Path $DataDir) -or -not (Test-OwnedByAdminOrSystem -Path $ExistingCfg))) {
+    throw "Security error: existing $DataDir or config.json is not owned by Administrators/SYSTEM. Remove it manually before installing."
+}
+
+Write-Host "[1/6] Preparing & hardening directories ($InstallDir, $DataDir)..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
-# Ensure parent ACLs and child inheritance are healthy before copying (recovers any broken ACLs from prior failed installs).
-& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" 2>$null | Out-Null
-& icacls "$InstallDir\*" /reset /T 2>$null | Out-Null
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" 2>$null | Out-Null
-& icacls "$DataDir\*" /reset /T 2>$null | Out-Null
+# Reclaim NTFS ownership and lock ACLs with locale-independent SIDs and /L (no symlink following) BEFORE copying/setup.
+Invoke-SystemIcacls @($InstallDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+Invoke-SystemIcacls @($InstallDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
+Invoke-SystemIcacls @($DataDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+Invoke-SystemIcacls @($DataDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C")
 
-Copy-Item -Force $SourceExe (Join-Path $InstallDir "timetracker.exe")
-if (Test-Path $SourceGuiExe) {
-    Copy-Item -Force $SourceGuiExe (Join-Path $InstallDir "screenlog-gui.exe")
+Copy-Item -Force -LiteralPath $SourceExe -Destination (Join-Path $InstallDir "timetracker.exe")
+if (Test-Path -LiteralPath $SourceGuiExe) {
+    Copy-Item -Force -LiteralPath $SourceGuiExe -Destination (Join-Path $InstallDir "screenlog-gui.exe")
 }
 $UninstSrc = Join-Path $SourceRoot "uninstall.ps1"
-if (Test-Path $UninstSrc) { Copy-Item -Force $UninstSrc (Join-Path $InstallDir "uninstall.ps1") }
+if (Test-Path -LiteralPath $UninstSrc) { Copy-Item -Force -LiteralPath $UninstSrc -Destination (Join-Path $InstallDir "uninstall.ps1") }
 
 $InstalledExe = Join-Path $InstallDir "timetracker.exe"
 $InstalledGuiExe = Join-Path $InstallDir "screenlog-gui.exe"
 
 Write-Host "[2/6] Configuring Master Password and SQLite storage..." -ForegroundColor Cyan
-if (-not (Test-Path (Join-Path $DataDir "config.json"))) {
+if (-not (Test-Path -LiteralPath (Join-Path $DataDir "config.json"))) {
     & $InstalledExe setup --data-dir $DataDir --bind $BindAddr
     if ($LASTEXITCODE -ne 0) { throw "Master password setup failed." }
 } else {
@@ -135,16 +200,16 @@ if (-not (Test-Path (Join-Path $DataDir "config.json"))) {
 }
 
 Write-Host "[3/6] Locking NTFS ACLs to prevent standard-user tampering..." -ForegroundColor Cyan
-& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
-& icacls "$InstallDir\*" /reset /T 2>$null | Out-Null
-& icacls $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
-& icacls "$DataDir\*" /reset /T 2>$null | Out-Null
+Invoke-SystemIcacls @($InstallDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+Invoke-SystemIcacls @($InstallDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
+Invoke-SystemIcacls @($DataDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+Invoke-SystemIcacls @($DataDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C")
 
 Write-Host "[4/6] Pinning protected ScreenLog shortcut to Public Desktop..." -ForegroundColor Cyan
 $PublicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
-if (-not $PublicDesktop) { $PublicDesktop = "$env:PUBLIC\Desktop" }
+if (-not $PublicDesktop) { throw "Unable to resolve Public Desktop folder." }
 $ShortcutPath = Join-Path $PublicDesktop "ScreenLog.lnk"
-if (Test-Path $InstalledGuiExe) {
+if (Test-Path -LiteralPath $InstalledGuiExe) {
     New-ProtectedDesktopShortcut -ShortcutPath $ShortcutPath -TargetExe $InstalledGuiExe -Arguments "--bind $BindAddr" -ServiceMode $true
 } else {
     New-ProtectedDesktopShortcut -ShortcutPath $ShortcutPath -TargetExe $InstalledExe -Arguments "gui --bind $BindAddr" -ServiceMode $true
@@ -155,7 +220,7 @@ Write-Host "[5/6] Registering paired LocalSystem Windows Services (TimeTrackerSv
 if ($LASTEXITCODE -ne 0) { throw "Service registration failed." }
 
 Write-Host "[6/6] Registering silent Task Scheduler logon fallback for interactive session agent..." -ForegroundColor Cyan
-if (Test-Path $InstalledGuiExe) {
+if (Test-Path -LiteralPath $InstalledGuiExe) {
     $Action = New-ScheduledTaskAction -Execute $InstalledGuiExe -Argument "--agent --data-dir `"$DataDir`""
 } else {
     $Action = New-ScheduledTaskAction -Execute $InstalledExe -Argument "agent --data-dir `"$DataDir`""

@@ -90,6 +90,84 @@ func ExtractDomain(rawURL string) string {
 	return host
 }
 
+var sensitiveQueryParamSubstrings = []string{
+	"token", "secret", "password", "passwd", "pwd", "apikey", "api_key",
+	"auth", "session", "sid", "sig", "signature", "jwt", "oauth", "credential",
+	"reset", "key", "nonce", "state", "code",
+}
+
+func isSensitiveQueryParam(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, s := range sensitiveQueryParamSubstrings {
+		if lower == s || strings.Contains(lower, s) {
+			// Avoid false positives on harmless video/search/encoding params.
+			if lower == "v" || lower == "q" || lower == "query" || lower == "search" || lower == "lang" || lower == "tab" || lower == "page" || lower == "sort" || lower == "filter" || lower == "keycode" || lower == "zipcode" || lower == "country_code" {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeURL strips embedded credentials (user:pass@), URL fragments (#...), and redacts
+// sensitive query parameter values (tokens, OAuth codes, passwords, API keys) while preserving
+// normal browsing URLs and domains intact.
+func SanitizeURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	if !strings.Contains(rawURL, "://") {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k := range q {
+			if isSensitiveQueryParam(k) {
+				q.Set(k, "REDACTED")
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection (CWE-1236) on CSV export.
+func sanitizeCSVCell(val string) string {
+	trimmed := strings.TrimLeft(val, " ")
+	if trimmed == "" {
+		return val
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + val
+	}
+	return val
+}
+
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 type ActivitySession struct {
 	ID              int64  `json:"id"`
 	StartTime       string `json:"start_time"`
@@ -174,9 +252,10 @@ type DBStats struct {
 }
 
 type Store struct {
-	mu     sync.Mutex
-	db     *sql.DB
-	dbPath string
+	mu          sync.Mutex
+	db          *sql.DB
+	dbPath      string
+	selfGUIPath string
 }
 
 // Open initializes the SQLite database in WAL mode with low-memory pragmas and applies schema.
@@ -184,9 +263,9 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)",
-		filepath.ToSlash(dbPath))
-	db, err := sql.Open("sqlite", dsn)
+	// Open plain filesystem path directly (avoids SQLite URI ?/# parameter injection;
+	// all PRAGMAs are applied explicitly below on the single connection).
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -214,13 +293,70 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	s := &Store{db: db, dbPath: dbPath}
+	guiPath := ""
+	if exe, err := os.Executable(); err == nil {
+		if abs, err2 := filepath.Abs(exe); err2 == nil {
+			exe = abs
+		}
+		guiPath = filepath.Clean(filepath.Join(filepath.Dir(exe), "screenlog-gui.exe"))
+	}
+
+	s := &Store{db: db, dbPath: dbPath, selfGUIPath: guiPath}
 	if err := s.migrateAppNames(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate app_name: %w", err)
 	}
 	_ = s.SetMeta("schema_version", "3")
 	return s, nil
+}
+
+// SetSelfGUIPath overrides the canonical screenlog-gui.exe path excluded from reports.
+func (s *Store) SetSelfGUIPath(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path != "" {
+		s.selfGUIPath = filepath.Clean(path)
+	}
+}
+
+// LoadRateLimit implements auth.RateLimitPersistence using SQLite app_meta.
+func (s *Store) LoadRateLimit() (int, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, time.Time{}
+	}
+	var fStr, uStr string
+	_ = s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'auth_failures'`).Scan(&fStr)
+	_ = s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'auth_locked_until'`).Scan(&uStr)
+	failures, _ := strconv.Atoi(fStr)
+	var lockedUntil time.Time
+	if unixSec, err := strconv.ParseInt(uStr, 10, 64); err == nil && unixSec > 0 {
+		lockedUntil = time.Unix(unixSec, 0)
+	}
+	return failures, lockedUntil
+}
+
+// SaveRateLimit implements auth.RateLimitPersistence using SQLite app_meta.
+func (s *Store) SaveRateLimit(failures int, lockedUntil time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return
+	}
+	nowStr := FormatTime(time.Now())
+	untilUnix := int64(0)
+	if !lockedUntil.IsZero() {
+		untilUnix = lockedUntil.Unix()
+	}
+	_, _ = s.db.Exec(`
+		INSERT INTO app_meta (key, value, updated_at) VALUES ('auth_failures', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		strconv.Itoa(failures), nowStr)
+	_, _ = s.db.Exec(`
+		INSERT INTO app_meta (key, value, updated_at) VALUES ('auth_locked_until', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		strconv.FormatInt(untilUnix, 10), nowStr)
 }
 
 // migrateAppNames ensures the app_name column and index exist on upgraded databases
@@ -358,7 +494,13 @@ func (s *Store) RecoverUnclosedSessions() (int64, error) {
 func (s *Store) StartSession(sess ActivitySession) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, sql.ErrConnDone
+	}
 
+	if sess.URL != "" {
+		sess.URL = SanitizeURL(sess.URL)
+	}
 	if sess.Domain == "" && sess.URL != "" {
 		sess.Domain = ExtractDomain(sess.URL)
 	}
@@ -406,9 +548,15 @@ func (s *Store) UpdateSession(id int64, endTime string, durationSeconds int64, i
 func (s *Store) InsertBrowserEvent(ev BrowserEvent) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, sql.ErrConnDone
+	}
 
 	if ev.Timestamp == "" {
 		ev.Timestamp = FormatTime(time.Now())
+	}
+	if ev.URL != "" {
+		ev.URL = SanitizeURL(ev.URL)
 	}
 	if ev.Domain == "" && ev.URL != "" {
 		ev.Domain = ExtractDomain(ev.URL)
@@ -550,6 +698,9 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 
 	var out []DailySummary
 	for cur := todayLocal; !cur.Before(firstDayLocal); cur = cur.AddDate(0, 0, -1) {
@@ -564,8 +715,9 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 				COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0),
 				COUNT(*)
 			FROM activity_sessions
-			WHERE start_time >= ? AND start_time < ? AND LOWER(process_name) != 'screenlog-gui.exe'`,
-			dayStartStr, dayEndStr,
+			WHERE start_time >= ? AND start_time < ?
+			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))`,
+			dayStartStr, dayEndStr, s.selfGUIPath,
 		).Scan(&d.ActiveSeconds, &d.IdleSeconds, &d.SessionCount)
 		if err != nil {
 			return nil, err
@@ -577,10 +729,11 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		_ = s.db.QueryRow(`
 			SELECT COALESCE(NULLIF(app_name, ''), process_name) AS top_app
 			FROM activity_sessions
-			WHERE start_time >= ? AND start_time < ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
+			WHERE start_time >= ? AND start_time < ? AND is_idle = 0
+			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
 			GROUP BY top_app
 			ORDER BY SUM(duration_seconds) DESC
-			LIMIT 1`, dayStartStr, dayEndStr).Scan(&d.TopProcess)
+			LIMIT 1`, dayStartStr, dayEndStr, s.selfGUIPath).Scan(&d.TopProcess)
 
 		_ = s.db.QueryRow(`
 			SELECT COUNT(*) FROM browser_events WHERE timestamp >= ? AND timestamp < ?`,
@@ -598,9 +751,14 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSummary, error) {
 	if limit <= 0 {
 		limit = 50
+	} else if limit > 500 {
+		limit = 500
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 
 	rows, err := s.db.Query(`
 		WITH filtered AS (
@@ -612,7 +770,9 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 				duration_seconds,
 				COALESCE(NULLIF(end_time, ''), start_time) AS eff_end
 			FROM activity_sessions
-			WHERE is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
+			WHERE is_idle = 0
+			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
+			  AND start_time >= ? AND start_time <= ?
 		),
 		ranked AS (
 			SELECT
@@ -642,7 +802,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 		FROM agg a
 		LEFT JOIN ranked r ON r.resolved_app = a.resolved_app AND r.rn = 1
 		ORDER BY a.total_sec DESC
-		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
+		LIMIT ?`, s.selfGUIPath, FormatTime(from), FormatTime(to), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -703,15 +863,23 @@ func (s *Store) GetDomainUsageTotals(from, to time.Time, limit int) ([]DomainUsa
 }
 
 func (s *Store) GetBrowserHistory(from, to time.Time, search, browser string, limit, offset int) ([]BrowserEvent, error) {
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 {
 		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
 	}
 	if offset < 0 {
 		offset = 0
 	}
+	return s.queryBrowserHistory(from, to, search, browser, limit, offset)
+}
 
+func (s *Store) queryBrowserHistory(from, to time.Time, search, browser string, limit, offset int) ([]BrowserEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 
 	query := `
 		SELECT id, timestamp, browser, event_type, url, domain, page_title, is_incognito, source
@@ -724,12 +892,18 @@ func (s *Store) GetBrowserHistory(from, to time.Time, search, browser string, li
 		args = append(args, browser)
 	}
 	if search != "" {
-		like := "%" + search + "%"
-		query += ` AND (url LIKE ? OR page_title LIKE ? OR domain LIKE ?)`
+		if r := []rune(search); len(r) > 256 {
+			search = string(r[:256])
+		}
+		like := "%" + escapeLikePattern(search) + "%"
+		query += ` AND (url LIKE ? ESCAPE '\' OR page_title LIKE ? ESCAPE '\' OR domain LIKE ? ESCAPE '\')`
 		args = append(args, like, like, like)
 	}
-	query += ` ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
+	query += ` ORDER BY timestamp DESC, id DESC`
+	if limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		args = append(args, limit, offset)
+	}
 
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -754,19 +928,35 @@ func (s *Store) GetBrowserHistory(from, to time.Time, search, browser string, li
 }
 
 func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySession, error) {
-	if limit <= 0 || limit > 5000 {
+	if limit <= 0 {
 		limit = 500
+	} else if limit > 5000 {
+		limit = 5000
 	}
+	return s.queryActivitySessions(from, to, limit)
+}
+
+func (s *Store) queryActivitySessions(from, to time.Time, limit int) ([]ActivitySession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 
-	rows, err := s.db.Query(`
+	query := `
 		SELECT id, start_time, end_time, duration_seconds, process_name, app_name, executable_path,
 		       window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
 		FROM activity_sessions
-		WHERE LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
-		ORDER BY start_time DESC, id DESC
-		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
+		WHERE NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
+		  AND start_time >= ? AND start_time <= ?
+		ORDER BY start_time DESC, id DESC`
+	args := []any{s.selfGUIPath, FormatTime(from), FormatTime(to)}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -798,17 +988,32 @@ func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySe
 }
 
 func (s *Store) GetTamperEvents(limit int) ([]TamperEvent, error) {
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 {
 		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
 	}
+	return s.queryTamperEvents(limit)
+}
+
+func (s *Store) queryTamperEvents(limit int) ([]TamperEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 
-	rows, err := s.db.Query(`
+	query := `
 		SELECT id, timestamp, event_type, severity, details
 		FROM tamper_events
-		ORDER BY timestamp DESC, id DESC
-		LIMIT ?`, limit)
+		ORDER BY timestamp DESC, id DESC`
+	var args []any
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -850,7 +1055,7 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 
 	switch kind {
 	case "activity", "sessions", "":
-		sessions, err := s.GetActivitySessions(from, to, 100000)
+		sessions, err := s.queryActivitySessions(from, to, 0)
 		if err != nil {
 			return err
 		}
@@ -864,14 +1069,16 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 		for _, a := range sessions {
 			if err := cw.Write([]string{
 				strconv.FormatInt(a.ID, 10), a.StartTime, a.EndTime, strconv.FormatInt(a.DurationSeconds, 10),
-				a.ProcessName, a.AppName, a.ExecutablePath, a.WindowTitle, a.URL, a.Domain,
-				strconv.FormatBool(a.IsIdle), strconv.FormatBool(a.IsIncognito), a.TrackingSource, a.MonitorID,
+				sanitizeCSVCell(a.ProcessName), sanitizeCSVCell(a.AppName), sanitizeCSVCell(a.ExecutablePath),
+				sanitizeCSVCell(a.WindowTitle), sanitizeCSVCell(a.URL), sanitizeCSVCell(a.Domain),
+				strconv.FormatBool(a.IsIdle), strconv.FormatBool(a.IsIncognito),
+				sanitizeCSVCell(a.TrackingSource), sanitizeCSVCell(a.MonitorID),
 			}); err != nil {
 				return err
 			}
 		}
 	case "browser":
-		events, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		events, err := s.queryBrowserHistory(from, to, "", "", 0, 0)
 		if err != nil {
 			return err
 		}
@@ -883,14 +1090,15 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 		}
 		for _, ev := range events {
 			if err := cw.Write([]string{
-				strconv.FormatInt(ev.ID, 10), ev.Timestamp, ev.Browser, ev.EventType, ev.URL, ev.Domain,
-				ev.PageTitle, strconv.FormatBool(ev.IsIncognito), ev.Source,
+				strconv.FormatInt(ev.ID, 10), ev.Timestamp, sanitizeCSVCell(ev.Browser), sanitizeCSVCell(ev.EventType),
+				sanitizeCSVCell(ev.URL), sanitizeCSVCell(ev.Domain), sanitizeCSVCell(ev.PageTitle),
+				strconv.FormatBool(ev.IsIncognito), sanitizeCSVCell(ev.Source),
 			}); err != nil {
 				return err
 			}
 		}
 	case "tamper":
-		events, err := s.GetTamperEvents(10000)
+		events, err := s.queryTamperEvents(0)
 		if err != nil {
 			return err
 		}
@@ -899,7 +1107,8 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 		}
 		for _, ev := range events {
 			if err := cw.Write([]string{
-				strconv.FormatInt(ev.ID, 10), ev.Timestamp, ev.EventType, ev.Severity, ev.Details,
+				strconv.FormatInt(ev.ID, 10), ev.Timestamp, sanitizeCSVCell(ev.EventType),
+				sanitizeCSVCell(ev.Severity), sanitizeCSVCell(ev.Details),
 			}); err != nil {
 				return err
 			}
@@ -915,33 +1124,33 @@ func (s *Store) ExportJSON(w io.Writer, kind string, from, to time.Time) error {
 	enc.SetIndent("", "  ")
 	switch kind {
 	case "activity", "sessions":
-		data, err := s.GetActivitySessions(from, to, 100000)
+		data, err := s.queryActivitySessions(from, to, 0)
 		if err != nil {
 			return err
 		}
 		return enc.Encode(data)
 	case "browser":
-		data, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		data, err := s.queryBrowserHistory(from, to, "", "", 0, 0)
 		if err != nil {
 			return err
 		}
 		return enc.Encode(data)
 	case "tamper":
-		data, err := s.GetTamperEvents(10000)
+		data, err := s.queryTamperEvents(0)
 		if err != nil {
 			return err
 		}
 		return enc.Encode(data)
 	case "all", "":
-		sessions, err := s.GetActivitySessions(from, to, 100000)
+		sessions, err := s.queryActivitySessions(from, to, 0)
 		if err != nil {
 			return err
 		}
-		browser, err := s.GetBrowserHistory(from, to, "", "", 100000, 0)
+		browser, err := s.queryBrowserHistory(from, to, "", "", 0, 0)
 		if err != nil {
 			return err
 		}
-		tamper, err := s.GetTamperEvents(10000)
+		tamper, err := s.queryTamperEvents(0)
 		if err != nil {
 			return err
 		}

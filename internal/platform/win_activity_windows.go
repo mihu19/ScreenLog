@@ -4,7 +4,10 @@ package platform
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -153,6 +156,7 @@ type WindowsActivityMonitor struct {
 	pollInterval time.Duration
 	onWindow     func(WindowSnapshot)
 	onPower      func(PowerEvent)
+	winEventCh   chan WindowSnapshot
 }
 
 func NewActivityMonitor(pollInterval time.Duration) ActivityMonitor {
@@ -178,9 +182,13 @@ func winEventProc(hWinEventHook uintptr, event uint32, hwnd uintptr, idObject in
 	hookMu.RLock()
 	m := activeMonitor
 	hookMu.RUnlock()
-	if m != nil && m.onWindow != nil {
+	if m != nil && m.winEventCh != nil {
 		if snap, err := inspectWindow(hwnd, "win_hook"); err == nil && snap.ProcessName != "" {
-			m.onWindow(snap)
+			// Non-blocking send so winEventProc never stalls the Win32 message pump.
+			select {
+			case m.winEventCh <- snap:
+			default:
+			}
 		}
 	}
 	return 0
@@ -195,34 +203,12 @@ func powerWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		now := time.Now().UTC()
 		switch uMsg {
 		case wmPowerBroadcast:
+			// Never dereference arbitrary lParam pointers in user-session WndProc (prevents spoofed pointer crashes).
 			switch wParam {
 			case pbtApmSuspend:
 				m.onPower(PowerEvent{Timestamp: now, Type: PowerSuspend, Details: "OS entering sleep/hibernate"})
 			case pbtApmResumeSuspend, pbtApmResumeAutomatic:
 				m.onPower(PowerEvent{Timestamp: now, Type: PowerResume, Details: "OS resumed from sleep/hibernate"})
-			case pbtPowerSettingChange:
-				if lParam != 0 {
-					pbs := (*powerBroadcastSetting)(unsafe.Pointer(lParam))
-					val := uint32(0)
-					if pbs.DataLength >= 4 {
-						val = *(*uint32)(unsafe.Pointer(&pbs.Data[0]))
-					} else if pbs.DataLength >= 1 {
-						val = uint32(pbs.Data[0])
-					}
-					if pbs.PowerSetting == guidLidSwitchStateChange {
-						if val == 0 {
-							m.onPower(PowerEvent{Timestamp: now, Type: PowerLidClose, Details: "Laptop lid closed"})
-						} else {
-							m.onPower(PowerEvent{Timestamp: now, Type: PowerLidOpen, Details: "Laptop lid opened"})
-						}
-					} else if pbs.PowerSetting == guidConsoleDisplayState {
-						if val == 0 {
-							m.onPower(PowerEvent{Timestamp: now, Type: PowerDisplayOff, Details: "Display turned off"})
-						} else if val == 1 {
-							m.onPower(PowerEvent{Timestamp: now, Type: PowerDisplayOn, Details: "Display turned on"})
-						}
-					}
-				}
 			}
 		case wmWTSSessionChange:
 			switch wParam {
@@ -242,6 +228,21 @@ func powerWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 func (m *WindowsActivityMonitor) Start(ctx context.Context, onWindow func(WindowSnapshot), onPower func(PowerEvent)) error {
 	m.onWindow = onWindow
 	m.onPower = onPower
+	m.winEventCh = make(chan WindowSnapshot, 8)
+
+	// Dispatch WinEventHook snapshots off the Win32 message-pump OS thread.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case snap := <-m.winEventCh:
+				if m.onWindow != nil {
+					m.onWindow(snap)
+				}
+			}
+		}
+	}()
 
 	hookMu.Lock()
 	activeMonitor = m
@@ -285,9 +286,11 @@ func (m *WindowsActivityMonitor) Start(ctx context.Context, onWindow func(Window
 			}
 		}()
 
-		// Hidden top-level (0x0) window to receive WM_POWERBROADCAST & WM_WTSSESSION_CHANGE.
-		// Note: WM_WTSSESSION_CHANGE & WM_POWERBROADCAST require a top-level hidden window (not HWND_MESSAGE).
-		className, _ := windows.UTF16PtrFromString("TimeTrackerPowerListener")
+		// Hidden top-level (0x0) window with randomized class name to prevent FindWindowW spoofing.
+		var rb [8]byte
+		_, _ = rand.Read(rb[:])
+		classStr := fmt.Sprintf("SLPower_%d_%s", os.Getpid(), hex.EncodeToString(rb[:]))
+		className, _ := windows.UTF16PtrFromString(classStr)
 		var wc wndClassExW
 		wc.cbSize = uint32(unsafe.Sizeof(wc))
 		wc.lpfnWndProc = wndProcCb

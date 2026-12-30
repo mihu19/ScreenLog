@@ -9,9 +9,13 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $RepoRoot
 
 try {
-    $TargetDir = Join-Path $RepoRoot $OutDir
-    if (Test-Path $TargetDir) {
-        Remove-Item -Recurse -Force $TargetDir
+    $RepoFull = [IO.Path]::GetFullPath($RepoRoot.Path).TrimEnd('\') + '\'
+    $TargetDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot $OutDir)).TrimEnd('\')
+    if (-not $TargetDir.StartsWith($RepoFull, [StringComparison]::OrdinalIgnoreCase) -or $TargetDir -eq $RepoFull.TrimEnd('\')) {
+        throw "Refusing to clean OutDir outside repository root: $TargetDir"
+    }
+    if (Test-Path -LiteralPath $TargetDir) {
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
     New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 

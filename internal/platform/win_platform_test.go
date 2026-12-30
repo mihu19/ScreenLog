@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,5 +117,62 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 	}
 	if _, err := os.Stat(lnk); !os.IsNotExist(err) {
 		t.Fatalf("expected shortcut to be removed")
+	}
+}
+
+func TestLocalDriveExecutableAndLoopbackPeerVerification(t *testing.T) {
+	// UNC & device paths must be rejected to prevent outbound SMB/NTLM auth from SYSTEM.
+	for _, bad := range []string{
+		`\\attacker.example\share\evil.exe`,
+		`//attacker.example/share/evil.exe`,
+		`\\.\pipe\malicious`,
+		`\\?\C:\Windows\System32\notepad.exe`,
+		`relative\app.exe`,
+		``,
+	} {
+		if isLocalDriveExecutable(bad) {
+			t.Errorf("isLocalDriveExecutable(%q) = true, want false", bad)
+		}
+	}
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	if !isLocalDriveExecutable(filepath.Join(sysRoot, "System32", "notepad.exe")) {
+		t.Errorf("expected local System32 notepad.exe path to be allowed")
+	}
+
+	// Verify GetExtendedTcpTable accurately identifies our own PID & exe on a loopback TCP socket.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	defer clientConn.Close()
+	serverConn := <-accepted
+	defer serverConn.Close()
+
+	pid, exe, ok := LoopbackPeerExecutable(serverConn.RemoteAddr().String(), serverConn.LocalAddr().String())
+	if !ok {
+		t.Fatalf("LoopbackPeerExecutable failed to resolve active loopback socket")
+	}
+	if int(pid) != os.Getpid() {
+		t.Fatalf("expected peer PID %d, got %d", os.Getpid(), pid)
+	}
+	selfExe, _ := os.Executable()
+	if !strings.EqualFold(filepath.Clean(exe), filepath.Clean(selfExe)) {
+		t.Fatalf("expected peer exe %q, got %q", selfExe, exe)
 	}
 }

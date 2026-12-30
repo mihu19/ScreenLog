@@ -11,40 +11,46 @@ import (
 	"time"
 )
 
-// Stub implementation for non-Windows OSes (macOS/Linux) so the codebase stays modular
-// and cross-compiles cleanly while OS-specific hooks can be added per platform.
+// Stub implementation for non-Windows builds so `go build` / `go test` remain cross-platform ready.
+// macOS (CoreGraphics/NSWorkspace) or Linux (X11/Wayland/DBus) backends can implement ActivityMonitor
+// and BrowserTabExtractor in dedicated _darwin.go / _linux.go files.
 
-type stubActivityMonitor struct{}
+type stubMonitor struct{}
 
-func NewActivityMonitor(_ time.Duration) ActivityMonitor { return &stubActivityMonitor{} }
+func NewActivityMonitor(_ time.Duration) ActivityMonitor { return &stubMonitor{} }
 
-func (s *stubActivityMonitor) Start(ctx context.Context, _ func(WindowSnapshot), _ func(PowerEvent)) error {
+func (s *stubMonitor) Start(ctx context.Context, _ func(WindowSnapshot), _ func(PowerEvent)) error {
 	<-ctx.Done()
 	return nil
 }
 
-func (s *stubActivityMonitor) CurrentWindow() (WindowSnapshot, error) {
-	return WindowSnapshot{}, errors.New("window tracking not yet implemented on this OS")
+func (s *stubMonitor) CurrentWindow() (WindowSnapshot, error) {
+	return WindowSnapshot{}, errors.New("activity monitoring not implemented on this OS yet")
 }
 
-func (s *stubActivityMonitor) IdleDuration() (time.Duration, error) {
+func (s *stubMonitor) IdleDuration() (time.Duration, error) {
 	return 0, nil
 }
 
-type stubBrowserTabExtractor struct{}
+type stubUIA struct{}
 
-func NewBrowserTabExtractor() BrowserTabExtractor { return &stubBrowserTabExtractor{} }
+func NewBrowserTabExtractor() BrowserTabExtractor { return &stubUIA{} }
+func (s *stubUIA) Extract(_ uintptr, _, windowTitle string) (BrowserTabInfo, error) {
+	return BrowserTabInfo{PageTitle: CleanBrowserTitle(windowTitle)}, nil
+}
+func (s *stubUIA) Close() {}
 
-func (s *stubBrowserTabExtractor) Extract(_ uintptr, processName, windowTitle string) (BrowserTabInfo, error) {
-	fam, _ := DetectBrowserFamily(processName)
-	return BrowserTabInfo{
-		PageTitle:   CleanBrowserTitle(windowTitle),
-		Browser:     fam,
-		IsIncognito: DetectIncognitoFromTitle(windowTitle),
-	}, nil
+type ManagedProcess struct {
+	PID int
 }
 
-func (s *stubBrowserTabExtractor) Close() {}
+func (p *ManagedProcess) Alive() bool      { return p != nil && IsProcessAlive(p.PID) }
+func (p *ManagedProcess) Terminate() error { return nil }
+func (p *ManagedProcess) Close()           {}
+
+func IsReparsePoint(_ string) bool  { return false }
+func HasReparsePoint(_ string) bool { return false }
+func CurrentUserSID() string        { return "" }
 
 func IsProcessAlive(pid int) bool {
 	if pid <= 0 {
@@ -67,19 +73,30 @@ func SpawnHiddenDetached(exe string, args ...string) (int, error) {
 	return pid, nil
 }
 
-func IsElevated() bool                                           { return os.Geteuid() == 0 }
-func LockDataDirACLs(dir string) error                           { return os.Chmod(dir, 0o700) }
-func HardenCurrentProcessDACL() error                            { return nil }
-func LaunchInActiveUserSession(exe, cmdLine string) (int, error) { return 0, errors.New("windows only") }
-func IsWindowsService() bool                                     { return false }
-func RunAsWindowsService(_ string, run func(context.Context) error, _ func() bool) error {
-	return run(context.Background())
+func IsElevated() bool                             { return os.Geteuid() == 0 }
+func VerifyAdminOnlyInstallDir(_ string) error     { return nil }
+func LockDataDirACLs(_ string) error               { return nil }
+func HardenCurrentProcessDACL() error              { return nil }
+func HideOwnConsoleWindow()                        {}
+func IsWindowsService() bool                       { return false }
+func LaunchInActiveUserSession(_ string, _ ...string) (*ManagedProcess, error) {
+	return nil, errors.New("Windows session bridge unavailable on this OS")
 }
-func InstallWindowsService(_, _, _, _ string, _ ...string) error { return errors.New("windows only") }
-func StartWindowsService(_ string) error                         { return errors.New("windows only") }
-func QueryWindowsServiceRunning(_ string) (bool, error)          { return false, errors.New("windows only") }
-func StopAndRemoveWindowsService(_ string) error                 { return errors.New("windows only") }
-func DesktopShortcutPath(_ bool) string                          { return "" }
+func RunAsWindowsService(_ string, _ func(context.Context) error, _ func() bool) error {
+	return errors.New("Windows SCM unavailable on this OS")
+}
+func RunAsWindowsServiceWithEvents(_ string, _ func(context.Context) error, _ func() bool, _ func(PowerEvent)) error {
+	return errors.New("Windows SCM unavailable on this OS")
+}
+func InstallWindowsService(_, _, _, _ string, _ ...string) error {
+	return errors.New("Windows SCM unavailable on this OS")
+}
+func StartWindowsService(_ string) error               { return errors.New("Windows SCM unavailable on this OS") }
+func RestartWindowsService(_ string) error             { return errors.New("Windows SCM unavailable on this OS") }
+func QueryWindowsServiceRunning(_ string) (bool, error) { return false, errors.New("Windows SCM unavailable on this OS") }
+func StopAndRemoveWindowsService(_ string) error       { return errors.New("Windows SCM unavailable on this OS") }
+
+func DesktopShortcutPath(_ bool) string { return "" }
 func EnsureProtectedDesktopShortcut(_, _, _, _ string, _ bool) (bool, error) {
 	return false, nil
 }
@@ -87,4 +104,3 @@ func RemoveProtectedDesktopShortcut(_ string) error { return nil }
 func AcquireSingleInstanceMutex(_ string) (func(), bool) {
 	return func() {}, true
 }
-func HideOwnConsoleWindow() {}

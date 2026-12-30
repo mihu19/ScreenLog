@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && (amd64 || arm64)
 
 package platform
 
@@ -25,6 +25,7 @@ var (
 	procCoUninitialize   = ole32.NewProc("CoUninitialize")
 	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
 	procVariantClear     = oleaut32.NewProc("VariantClear")
+	procSysStringLen     = oleaut32.NewProc("SysStringLen")
 )
 
 const (
@@ -62,7 +63,11 @@ var (
 	}
 )
 
-// comVariant matches the 24-byte Windows amd64 VARIANT layout.
+func hrFailed(hr uintptr) bool {
+	return int32(hr) < 0
+}
+
+// comVariant matches the 24-byte Windows amd64/arm64 VARIANT layout.
 type comVariant struct {
 	vt  uint16
 	r1  uint16
@@ -80,10 +85,14 @@ func (v *comVariant) asString() string {
 	if v.vt != vtBSTR || v.val == 0 {
 		return ""
 	}
-	byteLen := *(*uint32)(unsafe.Pointer(v.val - 4))
-	charLen := int(byteLen / 2)
-	if charLen <= 0 || charLen > 8192 {
+	// Query BSTR character length safely via oleaut32!SysStringLen (no manual v.val-4 pointer math).
+	n, _, _ := procSysStringLen.Call(v.val)
+	charLen := int(uint32(n))
+	if charLen <= 0 {
 		return ""
+	}
+	if charLen > 4096 {
+		charLen = 4096
 	}
 	slice := unsafe.Slice((*uint16)(unsafe.Pointer(v.val)), charLen)
 	return syscall.UTF16ToString(slice)
@@ -141,6 +150,8 @@ func (e *WindowsUIAExtractor) Extract(hwnd uintptr, processName, windowTitle str
 	case <-e.closeCh:
 		return BrowserTabInfo{}, errors.New("uia extractor closed")
 	case e.reqCh <- uiaRequest{hwnd: hwnd, processName: processName, windowTitle: windowTitle, resp: resp}:
+	default:
+		return BrowserTabInfo{}, errors.New("uia extractor busy")
 	}
 	select {
 	case r := <-resp:
@@ -155,7 +166,7 @@ func (e *WindowsUIAExtractor) worker() {
 	defer runtime.UnlockOSThread()
 
 	hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
-	if hr == 0 || hr == 1 {
+	if int32(hr) == 0 || int32(hr) == 1 {
 		defer procCoUninitialize.Call()
 	}
 
@@ -167,7 +178,7 @@ func (e *WindowsUIAExtractor) worker() {
 		uintptr(unsafe.Pointer(&iidIUIAutomation)),
 		uintptr(unsafe.Pointer(&uia)),
 	)
-	if hr != 0 || uia == 0 {
+	if hrFailed(hr) || uia == 0 {
 		for {
 			select {
 			case <-e.closeCh:
@@ -186,9 +197,6 @@ func (e *WindowsUIAExtractor) worker() {
 	}
 	defer comRelease(uia)
 
-	// Pre-create reusable property conditions:
-	// 1. Edit controls (browser address bar in Chrome/Edge/Brave/Opera/Firefox)
-	// 2. Document controls (exposes full URL via ValuePattern even in F11 fullscreen or non-English UI)
 	editCond := createControlTypeCond(uia, uiaEditControlTypeID)
 	if editCond != 0 {
 		defer comRelease(editCond)
@@ -211,6 +219,7 @@ func (e *WindowsUIAExtractor) worker() {
 
 func createControlTypeCond(uia uintptr, controlType int32) uintptr {
 	// IUIAutomation::CreatePropertyCondition is vtable index 23.
+	// On Windows amd64/arm64 ABI, structs > 8 bytes passed by value are passed via pointer.
 	var cond uintptr
 	var v comVariant
 	v.vt = vtI4
@@ -222,7 +231,10 @@ func createControlTypeCond(uia uintptr, controlType int32) uintptr {
 		uintptr(unsafe.Pointer(&v)),
 		uintptr(unsafe.Pointer(&cond)),
 	)
-	if hr != 0 {
+	if hrFailed(hr) {
+		if cond != 0 {
+			comRelease(cond)
+		}
 		return 0
 	}
 	return cond
@@ -242,12 +254,15 @@ func queryBrowserTab(uia, editCond, docCond, hwnd uintptr, processName, windowTi
 	// IUIAutomation::ElementFromHandle is vtable index 6.
 	var elem uintptr
 	hr, _, _ := syscall.SyscallN(comMethod(uia, 6), uia, hwnd, uintptr(unsafe.Pointer(&elem)))
-	if hr != 0 || elem == 0 {
+	if hrFailed(hr) || elem == 0 {
+		if elem != 0 {
+			comRelease(elem)
+		}
 		return out, nil
 	}
 	defer comRelease(elem)
 
-	// Strategy 1: Inspect Edit controls (address bar) — fast and works across all Chromium & Firefox builds.
+	// Strategy 1: Inspect Edit controls matching known address-bar AutomationId/Name patterns.
 	if editCond != 0 {
 		if urlStr := findURLInEditControls(elem, editCond); urlStr != "" {
 			out.URL = urlStr
@@ -270,25 +285,30 @@ func findURLInEditControls(root, editCond uintptr) string {
 	// IUIAutomationElement::FindAll is vtable index 6.
 	var arr uintptr
 	hr, _, _ := syscall.SyscallN(comMethod(root, 6), root, uintptr(treeScopeDescendants), editCond, uintptr(unsafe.Pointer(&arr)))
-	if hr != 0 || arr == 0 {
+	if hrFailed(hr) || arr == 0 {
+		if arr != 0 {
+			comRelease(arr)
+		}
 		return ""
 	}
 	defer comRelease(arr)
 
 	var length int32
 	hr, _, _ = syscall.SyscallN(comMethod(arr, 3), arr, uintptr(unsafe.Pointer(&length)))
-	if hr != 0 || length <= 0 {
+	if hrFailed(hr) || length <= 0 {
 		return ""
 	}
 	if length > 24 {
 		length = 24
 	}
 
-	var fallbackCandidate string
 	for i := int32(0); i < length; i++ {
 		var item uintptr
 		hr, _, _ := syscall.SyscallN(comMethod(arr, 4), arr, uintptr(i), uintptr(unsafe.Pointer(&item)))
-		if hr != 0 || item == 0 {
+		if hrFailed(hr) || item == 0 {
+			if item != 0 {
+				comRelease(item)
+			}
 			continue
 		}
 		autoID := strings.ToLower(getElementStringProp(item, uiaAutomationIDPropertyID))
@@ -302,38 +322,45 @@ func findURLInEditControls(root, editCond uintptr) string {
 
 		// Exact AutomationId match (Firefox: "urlbar-input"; Edge/Chrome omnibox variants).
 		if autoID == "urlbar-input" || autoID == "addressbar" || strings.Contains(autoID, "omnibox") {
-			return normalizeExtractedURL(val)
+			if looksLikeURL(val) {
+				return normalizeExtractedURL(val)
+			}
+			continue
 		}
 
 		// Address bar name match across Chrome, Edge, Brave, Opera, Vivaldi, Firefox.
-		if strings.Contains(name, "address") ||
+		// Never fall back to arbitrary web-page <input> elements (prevents harvesting form inputs/emails/tokens).
+		if strings.Contains(name, "address and search") ||
+			strings.Contains(name, "address bar") ||
 			strings.Contains(name, "search with") ||
-			strings.Contains(name, "url") ||
-			strings.Contains(name, "location") ||
-			strings.Contains(name, "adres") ||
 			strings.Contains(name, "barre d'adresse") ||
-			strings.Contains(name, "barra de direcciones") {
-			return normalizeExtractedURL(val)
-		}
-
-		if fallbackCandidate == "" && looksLikeURL(val) {
-			fallbackCandidate = normalizeExtractedURL(val)
+			strings.Contains(name, "barra de direcciones") ||
+			strings.Contains(name, "adressleiste") ||
+			name == "address" ||
+			name == "location" ||
+			name == "url" {
+			if looksLikeURL(val) {
+				return normalizeExtractedURL(val)
+			}
 		}
 	}
-	return fallbackCandidate
+	return ""
 }
 
 func findURLInDocumentControls(root, docCond uintptr) string {
 	var arr uintptr
 	hr, _, _ := syscall.SyscallN(comMethod(root, 6), root, uintptr(treeScopeDescendants), docCond, uintptr(unsafe.Pointer(&arr)))
-	if hr != 0 || arr == 0 {
+	if hrFailed(hr) || arr == 0 {
+		if arr != 0 {
+			comRelease(arr)
+		}
 		return ""
 	}
 	defer comRelease(arr)
 
 	var length int32
 	hr, _, _ = syscall.SyscallN(comMethod(arr, 3), arr, uintptr(unsafe.Pointer(&length)))
-	if hr != 0 || length <= 0 {
+	if hrFailed(hr) || length <= 0 {
 		return ""
 	}
 	if length > 6 {
@@ -343,7 +370,10 @@ func findURLInDocumentControls(root, docCond uintptr) string {
 	for i := int32(0); i < length; i++ {
 		var item uintptr
 		hr, _, _ := syscall.SyscallN(comMethod(arr, 4), arr, uintptr(i), uintptr(unsafe.Pointer(&item)))
-		if hr != 0 || item == 0 {
+		if hrFailed(hr) || item == 0 {
+			if item != 0 {
+				comRelease(item)
+			}
 			continue
 		}
 		val := strings.TrimSpace(getElementStringProp(item, uiaValueValuePropertyID))
@@ -359,10 +389,10 @@ func getElementStringProp(elem uintptr, propID int32) string {
 	// IUIAutomationElement::GetCurrentPropertyValue is vtable index 10.
 	var v comVariant
 	hr, _, _ := syscall.SyscallN(comMethod(elem, 10), elem, uintptr(propID), uintptr(unsafe.Pointer(&v)))
-	if hr != 0 {
+	defer v.clear()
+	if hrFailed(hr) {
 		return ""
 	}
-	defer v.clear()
 	return v.asString()
 }
 
@@ -377,6 +407,10 @@ func looksLikeURL(s string) bool {
 		strings.HasPrefix(lower, "brave://") || strings.HasPrefix(lower, "opera://") ||
 		strings.HasPrefix(lower, "vivaldi://") {
 		return true
+	}
+	// Reject email-like values (user@domain.com) without an explicit scheme.
+	if strings.Contains(lower, "@") {
+		return false
 	}
 	return strings.Contains(lower, ".") && len(lower) >= 4 && len(lower) < 2048
 }

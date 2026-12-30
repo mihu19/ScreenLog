@@ -3,9 +3,10 @@
 .SYNOPSIS
     In-place one-line updater for ScreenLog (no uninstall/reinstall required).
 .DESCRIPTION
-    Downloads the latest ScreenLog-Portable.zip from GitHub Releases, verifies its SHA-256 checksum,
-    authorizes a clean stop with your Master Password, replaces the binaries in place (preserving
-    your Master Password, config, and 30-day SQLite history), and restarts ScreenLog automatically.
+    Downloads the latest ScreenLog-Portable.zip from GitHub Releases into an ACL-hardened staging
+    folder, strictly verifies its SHA-256 checksum, authorizes a clean stop with your Master Password,
+    replaces the binaries in place (preserving your Master Password, config, and 30-day SQLite history),
+    and restarts ScreenLog automatically.
 .EXAMPLE
     # Update Service Mode installation (run in Administrator PowerShell):
     irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1 | iex
@@ -25,7 +26,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$IcaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -33,11 +36,88 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Invoke-SystemIcacls {
+    param([string[]]$ArgsList)
+    $out = & $IcaclsExe @ArgsList 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed (exit $LASTEXITCODE): $($out -join ' ')"
+    }
+}
+
+function New-AdminLockedTempDir {
+    param([string]$Prefix)
+    $base = Join-Path $env:SystemRoot "Temp"
+    $path = Join-Path $base ($Prefix + [Guid]::NewGuid().ToString("N"))
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+    $admSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $sec.SetOwner($admSid)
+    $inh = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, $full, $inh, $prop, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, $full, $inh, $prop, $allow)))
+    [void][System.IO.Directory]::CreateDirectory($path, $sec)
+    return $path
+}
+
+function Expand-ScreenLogZipSafe {
+    param([string]$ZipPath, [string]$DestDir)
+    $allowed = @("timetracker.exe", "screenlog-gui.exe", "install.ps1", "uninstall.ps1", "readme.md")
+    $destFull = [IO.Path]::GetFullPath($DestDir).TrimEnd('\') + '\'
+    $maxBytes = 100MB
+    $totalBytes = [int64]0
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            if ($entry.FullName -match '[/\\]' -or $entry.FullName.Contains("..")) {
+                throw "Refusing unexpected nested or traversal ZIP entry: $($entry.FullName)"
+            }
+            if ($allowed -notcontains $entry.Name.ToLowerInvariant()) {
+                throw "Refusing unexpected file inside archive: $($entry.Name)"
+            }
+            $totalBytes += $entry.Length
+            if ($totalBytes -gt $maxBytes) {
+                throw "Archive exceeds maximum safe uncompressed size ($maxBytes bytes)."
+            }
+            $targetPath = [IO.Path]::GetFullPath((Join-Path $DestDir $entry.Name))
+            if (-not $targetPath.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "ZIP entry resolves outside destination directory: $($entry.FullName)"
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Stop-ScreenLogProcessesInDir {
+    param([string]$Dir)
+    $prefix = [IO.Path]::GetFullPath($Dir).TrimEnd('\').ToLowerInvariant() + "\"
+    $procs = Get-CimInstance Win32_Process -Filter "Name='timetracker.exe' OR Name='screenlog-gui.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        if ($p.ExecutablePath -and $p.ExecutablePath.ToLowerInvariant().StartsWith($prefix)) {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw "Invalid Repo parameter: $Repo"
+}
+if ($Version -ne "latest" -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$') {
+    throw "Invalid Version parameter: $Version"
+}
+
 # Auto-detect Portable installation if Service Mode is not installed.
 if (-not $PortableUserMode) {
     $SvcExe = Join-Path $InstallDir "timetracker.exe"
     $PortExe = Join-Path $PortableDir "timetracker.exe"
-    if (-not (Test-Path $SvcExe) -and (Test-Path $PortExe)) {
+    if (-not (Test-Path -LiteralPath $SvcExe) -and (Test-Path -LiteralPath $PortExe)) {
         $PortableUserMode = $true
     }
 }
@@ -49,11 +129,23 @@ if (-not $PortableUserMode -and -not (Test-IsAdmin)) {
     exit 1
 }
 
-$TargetDir = if ($PortableUserMode) { $PortableDir } else { $InstallDir }
-$ActiveDataDir = if ($PortableUserMode) { Join-Path $PortableDir "data" } else { $DataDir }
+if (-not $PortableUserMode) {
+    $SvcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\TimeTrackerSvc"
+    if (Test-Path $SvcRegPath) {
+        $img = (Get-ItemProperty -Path $SvcRegPath -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+        if ($img -match '^"([^"]+timetracker\.exe)"' -or $img -match '^(\S+timetracker\.exe)') {
+            if (Test-Path -LiteralPath $Matches[1]) {
+                $InstallDir = Split-Path -Path $Matches[1] -Parent
+            }
+        }
+    }
+}
+
+$TargetDir = [IO.Path]::GetFullPath((if ($PortableUserMode) { $PortableDir } else { $InstallDir })).TrimEnd('\')
+$ActiveDataDir = [IO.Path]::GetFullPath((if ($PortableUserMode) { Join-Path $PortableDir "data" } else { $DataDir })).TrimEnd('\')
 $InstalledExe = Join-Path $TargetDir "timetracker.exe"
 
-if (-not (Test-Path $InstalledExe)) {
+if (-not (Test-Path -LiteralPath $InstalledExe)) {
     throw "No existing ScreenLog installation found at $TargetDir. Run web-install.ps1 for a fresh install."
 }
 
@@ -66,8 +158,12 @@ if ($Version -eq "latest") {
 $ZipUrl = "$BaseUrl/ScreenLog-Portable.zip"
 $ChecksumUrl = "$BaseUrl/checksums.txt"
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ScreenLog-Update-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+if ($PortableUserMode) {
+    $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ScreenLog-Update-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+} else {
+    $TempDir = New-AdminLockedTempDir -Prefix "ScreenLog-Update-"
+}
 
 try {
     $ZipPath = Join-Path $TempDir "ScreenLog-Portable.zip"
@@ -76,27 +172,18 @@ try {
 
     if (-not $SkipChecksum) {
         $ChecksumPath = Join-Path $TempDir "checksums.txt"
-        try {
-            Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
-            $ExpectedLine = Get-Content $ChecksumPath | Where-Object { $_ -match "ScreenLog-Portable\.zip$" } | Select-Object -First 1
-            if ($ExpectedLine) {
-                $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLower()
-                $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
-                if ($ActualHash -ne $ExpectedHash) {
-                    throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
-                }
-                Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
-            }
-        } catch {
-            if ($_.Exception.Message -like "SHA-256 checksum mismatch*") { throw }
-            Write-Warning "Could not verify checksums.txt ($($_.Exception.Message)); continuing."
+        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
+        $ExpectedLine = Get-Content -LiteralPath $ChecksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
+        if (-not $ExpectedLine) {
+            throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Update aborted."
         }
+        $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLowerInvariant()
+        $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
+        }
+        Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
     }
-
-    $ExtractDir = Join-Path $TempDir "bundle"
-    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
-    Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
-    Get-ChildItem -Path $ExtractDir -File | Unblock-File -ErrorAction SilentlyContinue
 
     Write-Host "[2/4] Authorizing clean stop (Master Password required; data & config preserved)..." -ForegroundColor Cyan
     & $InstalledExe stop --data-dir $ActiveDataDir
@@ -104,52 +191,66 @@ try {
         throw "Master password verification failed. Update aborted; existing installation unchanged."
     }
 
-    if (-not $PortableUserMode) {
-        & sc.exe stop TimeTrackerWatchdogSvc 2>$null | Out-Null
-        & sc.exe stop TimeTrackerSvc 2>$null | Out-Null
+    $ExtractDir = Join-Path $TempDir "bundle"
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+    Expand-ScreenLogZipSafe -ZipPath $ZipPath -DestDir $ExtractDir
+    Get-ChildItem -LiteralPath $ExtractDir -File | Unblock-File -ErrorAction SilentlyContinue
+
+    if (-not (Test-Path -LiteralPath (Join-Path $ExtractDir "timetracker.exe"))) {
+        throw "Downloaded archive is missing timetracker.exe. Update aborted."
     }
 
-    # Wait briefly for processes to exit cleanly, then ensure file locks are released.
+    if (-not $PortableUserMode) {
+        Disable-ScheduledTask -TaskName "TimeTrackerSessionAgent" -ErrorAction SilentlyContinue | Out-Null
+        Stop-ScheduledTask -TaskName "TimeTrackerSessionAgent" -ErrorAction SilentlyContinue
+        Stop-Service -Name "TimeTrackerWatchdogSvc" -Force -ErrorAction SilentlyContinue
+        Stop-Service -Name "TimeTrackerSvc" -Force -ErrorAction SilentlyContinue
+    }
+
+    # Wait briefly for processes in $TargetDir to exit cleanly, then ensure file locks are released.
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
-        $running = Get-Process -Name "timetracker", "screenlog-gui" -ErrorAction SilentlyContinue
+        $prefix = $TargetDir.ToLowerInvariant() + "\"
+        $running = Get-CimInstance Win32_Process -Filter "Name='timetracker.exe' OR Name='screenlog-gui.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($prefix) }
         if (-not $running) { break }
         Start-Sleep -Milliseconds 300
     }
-    Get-Process -Name "screenlog-gui", "timetracker" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-ScreenLogProcessesInDir -Dir $TargetDir
     Start-Sleep -Milliseconds 500
 
     Write-Host "[3/4] Replacing binaries in $TargetDir..." -ForegroundColor Cyan
     if (-not $PortableUserMode) {
-        & icacls $TargetDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" 2>$null | Out-Null
-        & icacls "$TargetDir\*" /reset /T 2>$null | Out-Null
+        Invoke-SystemIcacls @($TargetDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+        Invoke-SystemIcacls @($TargetDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
     }
 
     foreach ($fname in @("timetracker.exe", "screenlog-gui.exe", "install.ps1", "uninstall.ps1")) {
         $src = Join-Path $ExtractDir $fname
-        if (Test-Path $src) {
-            Copy-Item -Force $src (Join-Path $TargetDir $fname)
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -Force -LiteralPath $src -Destination (Join-Path $TargetDir $fname)
         }
     }
 
     if (-not $PortableUserMode) {
-        & icacls $TargetDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
-        & icacls "$TargetDir\*" /reset /T 2>$null | Out-Null
+        Invoke-SystemIcacls @($TargetDir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
+        Invoke-SystemIcacls @($TargetDir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX", "/T", "/C")
     }
 
     Write-Host "[4/4] Refreshing silent logon task and restarting ScreenLog..." -ForegroundColor Cyan
     $InstalledGuiExe = Join-Path $TargetDir "screenlog-gui.exe"
     if ($PortableUserMode) {
-        if (Test-Path $InstalledGuiExe) {
+        if (Test-Path -LiteralPath $InstalledGuiExe) {
             Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "TimeTracker" -Value "`"$InstalledGuiExe`" --start --data-dir `"$ActiveDataDir`""
         }
     } else {
-        if (Test-Path $InstalledGuiExe) {
+        if (Test-Path -LiteralPath $InstalledGuiExe) {
             $Action = New-ScheduledTaskAction -Execute $InstalledGuiExe -Argument "--agent --data-dir `"$ActiveDataDir`""
             $Trigger = New-ScheduledTaskTrigger -AtLogOn
             $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
             $Principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
             Register-ScheduledTask -TaskName "TimeTrackerSessionAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+            Enable-ScheduledTask -TaskName "TimeTrackerSessionAgent" -ErrorAction SilentlyContinue | Out-Null
         }
     }
 
@@ -164,7 +265,7 @@ try {
     Write-Host "`nScreenLog updated successfully! All activity history and settings were preserved." -ForegroundColor Green
 }
 finally {
-    if (Test-Path $TempDir) {
-        Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

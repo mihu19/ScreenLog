@@ -3,11 +3,13 @@ package ipc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
+	"timetracker/internal/config"
 	"timetracker/internal/platform"
 	"timetracker/internal/tracker"
 )
@@ -20,10 +22,18 @@ type Client struct {
 }
 
 func NewClient(bindAddr, internalSecret string) *Client {
+	if config.ValidateLoopbackBindAddr(bindAddr) != nil {
+		bindAddr = config.DefaultBindAddr
+	}
 	return &Client{
 		baseURL:        "http://" + bindAddr,
 		internalSecret: internalSecret,
-		httpClient:     &http.Client{Timeout: 5 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not allowed on local IPC")
+			},
+		},
 	}
 }
 
@@ -46,7 +56,7 @@ func (c *Client) IsStopping() bool {
 	var body struct {
 		Stopping bool `json:"stopping"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body); err != nil {
 		return false
 	}
 	return body.Stopping
@@ -65,8 +75,20 @@ func (c *Client) SendAgentPower(ev platform.PowerEvent) error {
 }
 
 func (c *Client) ControlAction(action, masterPassword string) error {
-	return c.postJSON("/api/v1/control/"+action, map[string]string{"password": masterPassword}, map[string]string{
+	switch action {
+	case "pause", "resume", "stop", "purge":
+	default:
+		return fmt.Errorf("unknown control action %q", action)
+	}
+	return c.postJSON("/api/v1/control/"+action, map[string]string{}, map[string]string{
 		"X-TT-Master-Password": masterPassword,
+	})
+}
+
+// RotatePassword asks the running daemon to rotate the Master Password so its in-memory config updates immediately.
+func (c *Client) RotatePassword(currentPassword, newPassword string) error {
+	return c.postJSON("/api/v1/settings", map[string]string{"new_password": newPassword}, map[string]string{
+		"X-TT-Master-Password": currentPassword,
 	})
 }
 
@@ -85,11 +107,11 @@ func (c *Client) GetStatus(masterPassword string) (map[string]any, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("daemon returned %d: %s", resp.StatusCode, string(b))
 	}
 	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
 		return nil, err
 	}
 	return out, nil

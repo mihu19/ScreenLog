@@ -254,3 +254,63 @@ func TestAppNameGroupingAndLegacyBackfill(t *testing.T) {
 		t.Fatalf("expected third app RuneLite (200s), got %+v", apps[2])
 	}
 }
+
+func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
+	// 1. URL sanitization redacts credentials/tokens/fragments while preserving normal URLs.
+	got := SanitizeURL("https://user:pass@app.example.com/callback?code=secret123&token=abc&v=normal#access_token=xyz")
+	if strings.Contains(got, "user:pass") || strings.Contains(got, "secret123") || strings.Contains(got, "abc") || strings.Contains(got, "access_token") {
+		t.Fatalf("SanitizeURL leaked sensitive material: %s", got)
+	}
+	if !strings.Contains(got, "v=normal") || !strings.Contains(got, "app.example.com/callback") {
+		t.Fatalf("SanitizeURL stripped non-sensitive parts: %s", got)
+	}
+
+	// 2. Uncapped CSV/JSON export (>550 sessions) & CSV formula injection neutralization.
+	dbPath := filepath.Join(t.TempDir(), "export_sec.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	for i := 0; i < 550; i++ {
+		title := "Normal Window"
+		if i == 0 {
+			title = "=CMD|' /C calc'!A0"
+		}
+		_, err := st.StartSession(ActivitySession{
+			StartTime:       FormatTime(now.Add(-time.Duration(i+1) * time.Second)),
+			EndTime:         FormatTime(now.Add(-time.Duration(i) * time.Second)),
+			DurationSeconds: 1,
+			ProcessName:     "Code.exe",
+			WindowTitle:     title,
+			IsClosed:        true,
+		})
+		if err != nil {
+			t.Fatalf("StartSession %d: %v", i, err)
+		}
+	}
+
+	var csvBuf bytes.Buffer
+	if err := st.ExportCSV(&csvBuf, "activity", now.Add(-time.Hour), now.Add(time.Minute)); err != nil {
+		t.Fatalf("ExportCSV: %v", err)
+	}
+	csvText := csvBuf.String()
+	lines := strings.Split(strings.TrimSpace(csvText), "\n")
+	// 1 header + 550 rows = 551 lines (proves old 500-row silent truncation is fixed).
+	if len(lines) != 551 {
+		t.Fatalf("expected 551 CSV lines (header + 550 rows), got %d", len(lines))
+	}
+	if !strings.Contains(csvText, "'=CMD|") {
+		t.Fatalf("expected CSV formula cell to be neutralized with leading quote")
+	}
+
+	// 3. Persistent rate-limit state round-trip.
+	until := time.Now().Add(30 * time.Second).Truncate(time.Second)
+	st.SaveRateLimit(5, until)
+	f, u := st.LoadRateLimit()
+	if f != 5 || !u.Equal(until) {
+		t.Fatalf("LoadRateLimit = (%d, %v), want (5, %v)", f, u, until)
+	}
+}

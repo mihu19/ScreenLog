@@ -2,9 +2,13 @@ package gui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -60,15 +64,38 @@ type Client struct {
 }
 
 func NewClient(bindAddr string) *Client {
-	if bindAddr == "" {
+	bindAddr = strings.TrimSpace(bindAddr)
+	bindAddr = strings.TrimPrefix(bindAddr, "http://")
+	bindAddr = strings.TrimPrefix(bindAddr, "https://")
+	bindAddr = strings.TrimRight(bindAddr, "/")
+	if !isLoopbackAddr(bindAddr) {
 		bindAddr = "127.0.0.1:47821"
 	}
-	if !strings.HasPrefix(bindAddr, "http://") && !strings.HasPrefix(bindAddr, "https://") {
-		bindAddr = "http://" + bindAddr
-	}
 	return &Client{
-		baseURL: strings.TrimRight(bindAddr, "/"),
-		http:    &http.Client{Timeout: 5 * time.Second},
+		baseURL: "http://" + bindAddr,
+		http: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not allowed on local GUI client")
+			},
+		},
+	}
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -90,7 +117,7 @@ func (c *Client) getJSON(path string, out any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(out)
 }
 
 type DailyItem struct {

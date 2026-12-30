@@ -5,7 +5,6 @@ package platform
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -61,7 +60,7 @@ func getKnownFolderPath(id *windows.GUID) string {
 		0,
 		uintptr(unsafe.Pointer(&pPath)),
 	)
-	if hr != 0 || pPath == 0 {
+	if int32(hr) < 0 || pPath == 0 {
 		return ""
 	}
 	defer procCoTaskMemFree.Call(pPath)
@@ -76,9 +75,6 @@ func DesktopShortcutPath(serviceMode bool) string {
 		if p := getKnownFolderPath(&folderIDPublicDesktop); p != "" {
 			return filepath.Join(p, desktopShortcutName)
 		}
-		if pub := os.Getenv("PUBLIC"); pub != "" {
-			return filepath.Join(pub, "Desktop", desktopShortcutName)
-		}
 		return filepath.Join(`C:\Users\Public\Desktop`, desktopShortcutName)
 	}
 	if p := getKnownFolderPath(&folderIDDesktop); p != "" {
@@ -92,13 +88,16 @@ func DesktopShortcutPath(serviceMode bool) string {
 
 // CreateWindowsShortcut writes a Windows .lnk shortcut using pure-Go COM (IShellLinkW + IPersistFile).
 func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description, iconPath string, iconIndex int) error {
+	if HasReparsePoint(shortcutPath) {
+		return fmt.Errorf("refusing to write shortcut through reparse point: %s", shortcutPath)
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
 		hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
-		needUninit := hr == 0 || hr == 1
+		needUninit := int32(hr) == 0 || int32(hr) == 1
 		if needUninit {
 			defer procCoUninitialize.Call()
 		}
@@ -111,8 +110,8 @@ func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description,
 			uintptr(unsafe.Pointer(&iidIShellLinkW)),
 			uintptr(unsafe.Pointer(&shellLink)),
 		)
-		if hr != 0 || shellLink == 0 {
-			errCh <- fmt.Errorf("CoCreateInstance(ShellLink) failed: 0x%x", hr)
+		if int32(hr) < 0 || shellLink == 0 {
+			errCh <- fmt.Errorf("CoCreateInstance(ShellLink) failed: 0x%x", uint32(hr))
 			return
 		}
 		defer comRelease(shellLink)
@@ -124,8 +123,8 @@ func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description,
 		}
 		// IShellLinkW::SetPath (vtable index 20)
 		hr, _, _ = syscall.SyscallN(comMethod(shellLink, 20), shellLink, uintptr(unsafe.Pointer(targetPtr)))
-		if hr != 0 {
-			errCh <- fmt.Errorf("IShellLinkW::SetPath failed: 0x%x", hr)
+		if int32(hr) < 0 {
+			errCh <- fmt.Errorf("IShellLinkW::SetPath failed: 0x%x", uint32(hr))
 			return
 		}
 
@@ -160,8 +159,8 @@ func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description,
 			uintptr(unsafe.Pointer(&iidIPersistFile)),
 			uintptr(unsafe.Pointer(&persistFile)),
 		)
-		if hr != 0 || persistFile == 0 {
-			errCh <- fmt.Errorf("QueryInterface(IPersistFile) failed: 0x%x", hr)
+		if int32(hr) < 0 || persistFile == 0 {
+			errCh <- fmt.Errorf("QueryInterface(IPersistFile) failed: 0x%x", uint32(hr))
 			return
 		}
 		defer comRelease(persistFile)
@@ -173,8 +172,8 @@ func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description,
 		}
 		// IPersistFile::Save (vtable index 6)
 		hr, _, _ = syscall.SyscallN(comMethod(persistFile, 6), persistFile, uintptr(unsafe.Pointer(lnkPtr)), 1)
-		if hr != 0 {
-			errCh <- fmt.Errorf("IPersistFile::Save failed: 0x%x", hr)
+		if int32(hr) < 0 {
+			errCh <- fmt.Errorf("IPersistFile::Save failed: 0x%x", uint32(hr))
 			return
 		}
 
@@ -183,29 +182,12 @@ func CreateWindowsShortcut(shortcutPath, targetPath, args, workDir, description,
 	return <-errCh
 }
 
-func runHiddenIcacls(args ...string) error {
-	cmd := exec.Command("icacls", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("icacls %v: %w (%s)", args, err, string(out))
-	}
-	return nil
-}
-
-func currentUserAccount() string {
-	user := os.Getenv("USERNAME")
-	domain := os.Getenv("USERDOMAIN")
-	if domain != "" && user != "" {
-		return domain + `\` + user
-	}
-	return user
-}
-
 // LockShortcutFile hardens a Desktop .lnk file with ReadOnly and allow-only (RX) NTFS ACLs
-// (without explicit DENY ACEs, which break Windows ShellExecute .lnk launching) so standard
-// deletion/modification is blocked while double-clicking opens the shortcut cleanly.
+// using absolute System32\icacls.exe, /L (no symlink traversal), and locale-independent SIDs.
 func LockShortcutFile(shortcutPath string, serviceMode bool) error {
+	if HasReparsePoint(shortcutPath) {
+		return fmt.Errorf("refusing to lock reparse-point shortcut: %s", shortcutPath)
+	}
 	p, err := windows.UTF16PtrFromString(shortcutPath)
 	if err != nil {
 		return err
@@ -213,33 +195,37 @@ func LockShortcutFile(shortcutPath string, serviceMode bool) error {
 	_ = windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_READONLY)
 
 	if serviceMode && IsElevated() {
-		return runHiddenIcacls(
-			shortcutPath,
+		_ = runSystemIcacls(shortcutPath, "/L", "/setowner", "*S-1-5-32-544")
+		return runSystemIcacls(
+			shortcutPath, "/L",
 			"/inheritance:r",
-			"/grant:r", "SYSTEM:(F)",
-			"/grant:r", "Administrators:(F)",
-			"/grant:r", "Users:(RX)",
+			"/grant:r", "*S-1-5-18:(F)",
+			"/grant:r", "*S-1-5-32-544:(F)",
+			"/grant:r", "*S-1-5-32-545:(RX)",
 		)
 	}
-	if acct := currentUserAccount(); acct != "" {
-		return runHiddenIcacls(
-			shortcutPath,
+	if sid := CurrentUserSID(); sid != "" {
+		return runSystemIcacls(
+			shortcutPath, "/L",
 			"/inheritance:r",
-			"/grant:r", "SYSTEM:(F)",
-			"/grant:r", "Administrators:(F)",
-			"/grant:r", fmt.Sprintf("%s:(RX)", acct),
+			"/grant:r", "*S-1-5-18:(F)",
+			"/grant:r", "*S-1-5-32-544:(F)",
+			"/grant:r", fmt.Sprintf("%s:(RX)", sid),
 		)
 	}
 	return nil
 }
 
-// UnlockShortcutFile removes the Deny-Delete ACLs and ReadOnly flag prior to authorized uninstall.
+// UnlockShortcutFile resets ACLs and ReadOnly flag prior to authorized uninstall or recreation.
 func UnlockShortcutFile(shortcutPath string) error {
-	_ = runHiddenIcacls(shortcutPath, "/remove:d", "Users")
-	if acct := currentUserAccount(); acct != "" {
-		_ = runHiddenIcacls(shortcutPath, "/remove:d", acct)
+	if IsReparsePoint(shortcutPath) {
+		return fmt.Errorf("refusing to unlock reparse-point shortcut: %s", shortcutPath)
 	}
-	_ = runHiddenIcacls(shortcutPath, "/reset")
+	_ = runSystemIcacls(shortcutPath, "/L", "/remove:d", "*S-1-5-32-545")
+	if sid := CurrentUserSID(); sid != "" {
+		_ = runSystemIcacls(shortcutPath, "/L", "/remove:d", sid)
+	}
+	_ = runSystemIcacls(shortcutPath, "/L", "/reset")
 	if p, err := windows.UTF16PtrFromString(shortcutPath); err == nil {
 		_ = windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_NORMAL)
 	}
@@ -247,22 +233,25 @@ func UnlockShortcutFile(shortcutPath string) error {
 }
 
 func defaultShortcutIconPath() string {
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
-	}
-	return filepath.Join(sysRoot, "System32", "timedate.cpl")
+	return systemToolPath("timedate.cpl")
 }
 
-// EnsureProtectedDesktopShortcut guarantees that shortcutPath exists, points to targetPath,
+// EnsureProtectedDesktopShortcut guarantees that shortcutPath exists, is not a symlink/junction,
 // and has non-removable NTFS ACLs applied. Returns restored=true if it had to recreate the shortcut.
 func EnsureProtectedDesktopShortcut(shortcutPath, targetPath, args, description string, serviceMode bool) (bool, error) {
 	if shortcutPath == "" || targetPath == "" {
 		return false, nil
 	}
+	if HasReparsePoint(filepath.Dir(shortcutPath)) {
+		return false, fmt.Errorf("desktop folder contains reparse point: %s", shortcutPath)
+	}
+	if IsReparsePoint(shortcutPath) {
+		// Refuse to follow symlink/junction planted at shortcut path.
+		return false, fmt.Errorf("refusing to follow reparse point at %s", shortcutPath)
+	}
 
-	fi, err := os.Stat(shortcutPath)
-	if err == nil && fi.Size() > 0 {
+	fi, err := os.Lstat(shortcutPath)
+	if err == nil && fi.Size() > 0 && fi.Mode().IsRegular() {
 		// Verify ReadOnly attribute is still intact; re-lock if tampered with.
 		if p, pErr := windows.UTF16PtrFromString(shortcutPath); pErr == nil {
 			if attrs, aErr := windows.GetFileAttributes(p); aErr == nil && (attrs&windows.FILE_ATTRIBUTE_READONLY) == 0 {
@@ -298,7 +287,10 @@ func RemoveProtectedDesktopShortcut(shortcutPath string) error {
 	if shortcutPath == "" {
 		return nil
 	}
-	if _, err := os.Stat(shortcutPath); os.IsNotExist(err) {
+	if IsReparsePoint(shortcutPath) {
+		return os.Remove(shortcutPath)
+	}
+	if _, err := os.Lstat(shortcutPath); os.IsNotExist(err) {
 		return nil
 	}
 	_ = UnlockShortcutFile(shortcutPath)
