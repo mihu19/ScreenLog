@@ -678,8 +678,8 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 		return []colSpec{
 			{title: "Start (" + tz + ")", width: a.s(155)},
 			{title: "Duration", width: a.s(90), right: true},
-			{title: "Process", width: a.s(150)},
-			{title: "Window / Tab Title", width: a.s(270)},
+			{title: "Application", width: a.s(165)},
+			{title: "Window / Tab Title", width: a.s(265)},
 			{title: "Domain", width: a.s(150)},
 		}
 	}
@@ -728,6 +728,13 @@ func (a *explorerWindow) addListRow(rowIdx int, values []string) {
 		}
 		procSendMessageW.Call(a.listView, lvmSetItemTextW, uintptr(rowIdx), uintptr(unsafe.Pointer(&subItem)))
 	}
+}
+
+func displayAppName(appName, processName string) string {
+	if strings.TrimSpace(appName) != "" {
+		return appName
+	}
+	return processName
 }
 
 func matchesSearch(q string, fields ...string) bool {
@@ -803,7 +810,8 @@ func (a *explorerWindow) populateListView() {
 			if strings.EqualFold(item.ProcessName, "screenlog-gui.exe") {
 				continue
 			}
-			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle, FormatLocalTime(item.LastUsed)) {
+			label := displayAppName(item.AppName, item.ProcessName)
+			if !matchesSearch(q, label, item.ProcessName, item.LastWindowTitle, FormatLocalTime(item.LastUsed)) {
 				continue
 			}
 			apps = append(apps, item)
@@ -814,7 +822,9 @@ func (a *explorerWindow) populateListView() {
 			case "date":
 				less = apps[i].LastUsed < apps[j].LastUsed
 			case "name":
-				less = strings.ToLower(apps[i].ProcessName) < strings.ToLower(apps[j].ProcessName)
+				ni := strings.ToLower(displayAppName(apps[i].AppName, apps[i].ProcessName))
+				nj := strings.ToLower(displayAppName(apps[j].AppName, apps[j].ProcessName))
+				less = ni < nj
 			case "sessions":
 				less = apps[i].SessionCount < apps[j].SessionCount
 			default: // "time"
@@ -827,7 +837,7 @@ func (a *explorerWindow) populateListView() {
 		})
 		for _, item := range apps {
 			a.addListRow(row, []string{
-				item.ProcessName,
+				displayAppName(item.AppName, item.ProcessName),
 				FormatDuration(item.TotalSeconds),
 				fmt.Sprintf("%.1f%%", item.Percentage),
 				strconv.FormatInt(item.SessionCount, 10),
@@ -873,17 +883,17 @@ func (a *explorerWindow) populateListView() {
 				continue
 			}
 			ts := FormatLocalTime(sess.StartTime)
-			if !matchesSearch(q, ts, sess.ProcessName, sess.WindowTitle, sess.Domain) {
-				continue
-			}
-			procName := sess.ProcessName
+			appLabel := displayAppName(sess.AppName, sess.ProcessName)
 			if sess.IsIdle {
-				procName = "(Idle)"
+				appLabel = "(Idle)"
+			}
+			if !matchesSearch(q, ts, appLabel, sess.ProcessName, sess.WindowTitle, sess.Domain) {
+				continue
 			}
 			a.addListRow(row, []string{
 				ts,
 				FormatDuration(sess.DurationSeconds),
-				procName,
+				appLabel,
 				sess.WindowTitle,
 				sess.Domain,
 			})
@@ -1332,8 +1342,9 @@ func (a *explorerWindow) paint() {
 		if snap != nil && snap.Online {
 			activeStr = FormatDuration(snap.ActiveSeconds)
 			idleStr = FormatDuration(snap.IdleSeconds)
-			if snap.CurrentProcess != "" {
-				nowStr = snap.CurrentProcess
+			curName := displayAppName(snap.CurrentApp, snap.CurrentProcess)
+			if curName != "" {
+				nowStr = curName
 				if snap.CurrentTitle != "" {
 					nowStr += " - " + snap.CurrentTitle
 				}

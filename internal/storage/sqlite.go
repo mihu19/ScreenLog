@@ -17,6 +17,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"timetracker/internal/platform"
 )
 
 //go:embed schema.sql
@@ -94,6 +96,7 @@ type ActivitySession struct {
 	EndTime         string `json:"end_time"`
 	DurationSeconds int64  `json:"duration_seconds"`
 	ProcessName     string `json:"process_name"`
+	AppName         string `json:"app_name"`
 	ExecutablePath  string `json:"executable_path"`
 	WindowTitle     string `json:"window_title"`
 	URL             string `json:"url"`
@@ -136,6 +139,7 @@ type DailySummary struct {
 }
 
 type AppUsageSummary struct {
+	AppName         string  `json:"app_name"`
 	ProcessName     string  `json:"process_name"`
 	TotalSeconds    int64   `json:"total_seconds"`
 	SessionCount    int64   `json:"session_count"`
@@ -211,8 +215,97 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	s := &Store{db: db, dbPath: dbPath}
-	_ = s.SetMeta("schema_version", "2")
+	if err := s.migrateAppNames(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate app_name: %w", err)
+	}
+	_ = s.SetMeta("schema_version", "3")
 	return s, nil
+}
+
+// migrateAppNames ensures the app_name column and index exist on upgraded databases
+// and backfills human-readable names for existing activity rows once.
+func (s *Store) migrateAppNames() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	hasCol := false
+	rows, err := s.db.Query(`PRAGMA table_info(activity_sessions)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil {
+			if strings.EqualFold(name, "app_name") {
+				hasCol = true
+			}
+		}
+	}
+	_ = rows.Close()
+
+	if !hasCol {
+		if _, err := s.db.Exec(`ALTER TABLE activity_sessions ADD COLUMN app_name TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_activity_start_idle_app ON activity_sessions (start_time, is_idle, app_name)`); err != nil {
+		return err
+	}
+
+	type pendingRow struct {
+		id      int64
+		appName string
+	}
+	qRows, err := s.db.Query(`SELECT id, process_name, executable_path, window_title, is_idle FROM activity_sessions WHERE app_name = ''`)
+	if err != nil {
+		return err
+	}
+	var updates []pendingRow
+	for qRows.Next() {
+		var id int64
+		var proc, exe, title string
+		var isIdle int
+		if err := qRows.Scan(&id, &proc, &exe, &title, &isIdle); err != nil {
+			_ = qRows.Close()
+			return err
+		}
+		name := "Idle"
+		if isIdle == 0 {
+			name = platform.ResolveAppName(proc, exe, title)
+		}
+		if name == "" {
+			name = proc
+		}
+		updates = append(updates, pendingRow{id: id, appName: name})
+	}
+	_ = qRows.Close()
+
+	if len(updates) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`UPDATE activity_sessions SET app_name = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, u := range updates {
+		if _, err := stmt.Exec(u.appName, u.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error {
@@ -269,15 +362,22 @@ func (s *Store) StartSession(sess ActivitySession) (int64, error) {
 	if sess.Domain == "" && sess.URL != "" {
 		sess.Domain = ExtractDomain(sess.URL)
 	}
+	if sess.AppName == "" {
+		if sess.IsIdle {
+			sess.AppName = "Idle"
+		} else {
+			sess.AppName = platform.ResolveAppName(sess.ProcessName, sess.ExecutablePath, sess.WindowTitle)
+		}
+	}
 	if sess.EndTime == "" {
 		sess.EndTime = sess.StartTime
 	}
 	res, err := s.db.Exec(`
 		INSERT INTO activity_sessions (
-			start_time, end_time, duration_seconds, process_name, executable_path,
+			start_time, end_time, duration_seconds, process_name, app_name, executable_path,
 			window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.StartTime, sess.EndTime, sess.DurationSeconds, sess.ProcessName, sess.ExecutablePath,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.StartTime, sess.EndTime, sess.DurationSeconds, sess.ProcessName, sess.AppName, sess.ExecutablePath,
 		sess.WindowTitle, sess.URL, sess.Domain, boolToInt(sess.IsIdle), boolToInt(sess.IsIncognito),
 		sess.TrackingSource, sess.MonitorID, boolToInt(sess.IsClosed),
 	)
@@ -475,10 +575,10 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		}
 
 		_ = s.db.QueryRow(`
-			SELECT process_name
+			SELECT COALESCE(NULLIF(app_name, ''), process_name) AS top_app
 			FROM activity_sessions
 			WHERE start_time >= ? AND start_time < ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
-			GROUP BY process_name
+			GROUP BY top_app
 			ORDER BY SUM(duration_seconds) DESC
 			LIMIT 1`, dayStartStr, dayEndStr).Scan(&d.TopProcess)
 
@@ -503,16 +603,45 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 	defer s.mu.Unlock()
 
 	rows, err := s.db.Query(`
+		WITH filtered AS (
+			SELECT
+				id,
+				COALESCE(NULLIF(app_name, ''), process_name) AS resolved_app,
+				process_name,
+				window_title,
+				duration_seconds,
+				COALESCE(NULLIF(end_time, ''), start_time) AS eff_end
+			FROM activity_sessions
+			WHERE is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
+		),
+		ranked AS (
+			SELECT
+				resolved_app,
+				process_name,
+				window_title,
+				eff_end,
+				ROW_NUMBER() OVER (PARTITION BY resolved_app ORDER BY eff_end DESC, id DESC) AS rn
+			FROM filtered
+		),
+		agg AS (
+			SELECT
+				resolved_app,
+				COALESCE(SUM(duration_seconds), 0) AS total_sec,
+				COUNT(*) AS sess_cnt,
+				MAX(eff_end) AS last_used
+			FROM filtered
+			GROUP BY resolved_app
+		)
 		SELECT
-			process_name,
-			COALESCE(SUM(duration_seconds), 0) AS total_sec,
-			COUNT(*) AS sess_cnt,
-			MAX(window_title) AS sample_title,
-			COALESCE(MAX(end_time), MAX(start_time), '') AS last_used
-		FROM activity_sessions
-		WHERE is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
-		GROUP BY process_name
-		ORDER BY total_sec DESC
+			a.resolved_app,
+			COALESCE(r.process_name, a.resolved_app),
+			a.total_sec,
+			a.sess_cnt,
+			COALESCE(r.window_title, ''),
+			COALESCE(a.last_used, '')
+		FROM agg a
+		LEFT JOIN ranked r ON r.resolved_app = a.resolved_app AND r.rn = 1
+		ORDER BY a.total_sec DESC
 		LIMIT ?`, FormatTime(from), FormatTime(to), limit)
 	if err != nil {
 		return nil, err
@@ -523,7 +652,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 	var grandTotal int64
 	for rows.Next() {
 		var a AppUsageSummary
-		if err := rows.Scan(&a.ProcessName, &a.TotalSeconds, &a.SessionCount, &a.LastWindowTitle, &a.LastUsed); err != nil {
+		if err := rows.Scan(&a.AppName, &a.ProcessName, &a.TotalSeconds, &a.SessionCount, &a.LastWindowTitle, &a.LastUsed); err != nil {
 			return nil, err
 		}
 		grandTotal += a.TotalSeconds
@@ -632,7 +761,7 @@ func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySe
 	defer s.mu.Unlock()
 
 	rows, err := s.db.Query(`
-		SELECT id, start_time, end_time, duration_seconds, process_name, executable_path,
+		SELECT id, start_time, end_time, duration_seconds, process_name, app_name, executable_path,
 		       window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
 		FROM activity_sessions
 		WHERE LOWER(process_name) != 'screenlog-gui.exe' AND start_time >= ? AND start_time <= ?
@@ -648,7 +777,7 @@ func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySe
 		var a ActivitySession
 		var idle, inc, closed int
 		if err := rows.Scan(
-			&a.ID, &a.StartTime, &a.EndTime, &a.DurationSeconds, &a.ProcessName, &a.ExecutablePath,
+			&a.ID, &a.StartTime, &a.EndTime, &a.DurationSeconds, &a.ProcessName, &a.AppName, &a.ExecutablePath,
 			&a.WindowTitle, &a.URL, &a.Domain, &idle, &inc, &a.TrackingSource, &a.MonitorID, &closed,
 		); err != nil {
 			return nil, err
@@ -656,6 +785,13 @@ func (s *Store) GetActivitySessions(from, to time.Time, limit int) ([]ActivitySe
 		a.IsIdle = idle != 0
 		a.IsIncognito = inc != 0
 		a.IsClosed = closed != 0
+		if a.AppName == "" {
+			if a.IsIdle {
+				a.AppName = "Idle"
+			} else {
+				a.AppName = platform.ResolveAppName(a.ProcessName, a.ExecutablePath, a.WindowTitle)
+			}
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -719,7 +855,7 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 			return err
 		}
 		if err := cw.Write([]string{
-			"id", "start_time", "end_time", "duration_seconds", "process_name",
+			"id", "start_time", "end_time", "duration_seconds", "process_name", "app_name",
 			"executable_path", "window_title", "url", "domain", "is_idle",
 			"is_incognito", "tracking_source", "monitor_id",
 		}); err != nil {
@@ -728,7 +864,7 @@ func (s *Store) ExportCSV(w io.Writer, kind string, from, to time.Time) error {
 		for _, a := range sessions {
 			if err := cw.Write([]string{
 				strconv.FormatInt(a.ID, 10), a.StartTime, a.EndTime, strconv.FormatInt(a.DurationSeconds, 10),
-				a.ProcessName, a.ExecutablePath, a.WindowTitle, a.URL, a.Domain,
+				a.ProcessName, a.AppName, a.ExecutablePath, a.WindowTitle, a.URL, a.Domain,
 				strconv.FormatBool(a.IsIdle), strconv.FormatBool(a.IsIncognito), a.TrackingSource, a.MonitorID,
 			}); err != nil {
 				return err

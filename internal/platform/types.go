@@ -12,6 +12,7 @@ type WindowSnapshot struct {
 	WindowHandle   uintptr   `json:"window_handle"`
 	PID            uint32    `json:"pid"`
 	ProcessName    string    `json:"process_name"`
+	AppName        string    `json:"app_name,omitempty"`
 	ExecutablePath string    `json:"executable_path"`
 	WindowTitle    string    `json:"window_title"`
 	MonitorID      string    `json:"monitor_id"`

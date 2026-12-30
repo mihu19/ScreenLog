@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -402,10 +403,19 @@ func inspectWindow(hwnd uintptr, source string) (WindowSnapshot, error) {
 	if exePath != "" {
 		procName = filepath.Base(exePath)
 	}
+	// Unwrap UWP / Microsoft Store apps hosted inside ApplicationFrameHost.exe.
+	if strings.EqualFold(procName, "ApplicationFrameHost.exe") {
+		if realPID, realExe, realProc := unwrapUWPWindow(hwnd, pid); realProc != "" {
+			pid = realPID
+			exePath = realExe
+			procName = realProc
+		}
+	}
 	if procName == "" {
 		procName = fmt.Sprintf("pid_%d", pid)
 	}
 
+	appName := ResolveAppName(procName, exePath, title)
 	monID := getMonitorID(hwnd)
 	family, isBrowser := DetectBrowserFamily(procName)
 	isIncognito := isBrowser && DetectIncognitoFromTitle(title)
@@ -415,6 +425,7 @@ func inspectWindow(hwnd uintptr, source string) (WindowSnapshot, error) {
 		WindowHandle:   hwnd,
 		PID:            pid,
 		ProcessName:    procName,
+		AppName:        appName,
 		ExecutablePath: exePath,
 		WindowTitle:    title,
 		MonitorID:      monID,

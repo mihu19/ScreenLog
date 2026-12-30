@@ -659,11 +659,15 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-24s %-10s %-8s %-6s %-22s %s\n", "PROCESS", "ACTIVE", "SHARE", "SESS", "LAST USED ("+tzLabel+")", "RECENT WINDOW")
+		fmt.Printf("%-24s %-10s %-8s %-6s %-22s %s\n", "APPLICATION", "ACTIVE", "SHARE", "SESS", "LAST USED ("+tzLabel+")", "RECENT WINDOW")
 		fmt.Println(strings.Repeat("-", 107))
 		for _, r := range rows {
+			name := r.AppName
+			if name == "" {
+				name = r.ProcessName
+			}
 			fmt.Printf("%-24s %-10s %6.1f%%  %-6d %-22s %s\n",
-				trunc(r.ProcessName, 23), fmtDur(r.TotalSeconds), r.Percentage, r.SessionCount, storage.FormatDisplayTime(r.LastUsed), trunc(r.LastWindowTitle, 36))
+				trunc(name, 23), fmtDur(r.TotalSeconds), r.Percentage, r.SessionCount, storage.FormatDisplayTime(r.LastUsed), trunc(r.LastWindowTitle, 36))
 		}
 	case "browser":
 		rows, err := st.GetBrowserHistory(from, now.Add(time.Minute), *search, "", *limit, 0)

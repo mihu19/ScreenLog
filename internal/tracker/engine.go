@@ -26,6 +26,7 @@ type activeSessionState struct {
 	lastSeen       time.Time
 	lastCheckpoint time.Time
 	processName    string
+	appName        string
 	execPath       string
 	windowTitle    string
 	url            string
@@ -42,6 +43,7 @@ type EngineStatus struct {
 	Paused             bool   `json:"paused"`
 	Suspended          bool   `json:"suspended"`
 	CurrentProcess     string `json:"current_process"`
+	CurrentApp         string `json:"current_app,omitempty"`
 	CurrentTitle       string `json:"current_title"`
 	CurrentURL         string `json:"current_url"`
 	IsIdle             bool   `json:"is_idle"`
@@ -300,13 +302,18 @@ func (e *Engine) HandleSnapshot(snap AgentSnapshot) {
 
 func (e *Engine) applyActiveWindowLocked(win platform.WindowSnapshot, urlStr, title, source string, isIncognito bool, now time.Time) {
 	cfg := e.cfgMgr.Get()
+	appName := win.AppName
+	if appName == "" {
+		appName = platform.ResolveAppName(win.ProcessName, win.ExecutablePath, title)
+	}
 	if e.current != nil && !e.current.isIdle {
 		sameProc := strings.EqualFold(e.current.processName, win.ProcessName)
+		sameApp := e.current.appName == appName
 		sameTitle := e.current.windowTitle == title
 		sameURL := e.current.url == urlStr
 		sameIncog := e.current.isIncognito == isIncognito
 
-		if sameProc && sameTitle && sameURL && sameIncog {
+		if sameProc && sameApp && sameTitle && sameURL && sameIncog {
 			e.extendCurrentLocked(now, cfg.CheckpointSeconds)
 			return
 		}
@@ -319,6 +326,7 @@ func (e *Engine) applyActiveWindowLocked(win platform.WindowSnapshot, urlStr, ti
 		EndTime:         storage.FormatTime(now),
 		DurationSeconds: 0,
 		ProcessName:     win.ProcessName,
+		AppName:         appName,
 		ExecutablePath:  win.ExecutablePath,
 		WindowTitle:     title,
 		URL:             urlStr,
@@ -339,6 +347,7 @@ func (e *Engine) applyActiveWindowLocked(win platform.WindowSnapshot, urlStr, ti
 		lastSeen:       now,
 		lastCheckpoint: now,
 		processName:    win.ProcessName,
+		appName:        appName,
 		execPath:       win.ExecutablePath,
 		windowTitle:    title,
 		url:            urlStr,
@@ -360,6 +369,7 @@ func (e *Engine) startIdleLocked(idleStart, now time.Time) {
 		EndTime:         storage.FormatTime(now),
 		DurationSeconds: dur,
 		ProcessName:     "IDLE",
+		AppName:         "Idle",
 		WindowTitle:     "User Inactive",
 		IsIdle:          true,
 		TrackingSource:  "idle",
@@ -375,6 +385,7 @@ func (e *Engine) startIdleLocked(idleStart, now time.Time) {
 		lastSeen:       now,
 		lastCheckpoint: now,
 		processName:    "IDLE",
+		appName:        "Idle",
 		windowTitle:    "User Inactive",
 		isIdle:         true,
 		source:         "idle",
@@ -431,6 +442,7 @@ func (e *Engine) Status() EngineStatus {
 	}
 	if e.current != nil {
 		st.CurrentProcess = e.current.processName
+		st.CurrentApp = e.current.appName
 		st.CurrentTitle = e.current.windowTitle
 		st.CurrentURL = e.current.url
 		st.IsIdle = e.current.isIdle

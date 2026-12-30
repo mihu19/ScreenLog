@@ -103,6 +103,7 @@ type DailyItem struct {
 }
 
 type AppItem struct {
+	AppName         string  `json:"app_name"`
 	ProcessName     string  `json:"process_name"`
 	TotalSeconds    int64   `json:"total_seconds"`
 	SessionCount    int64   `json:"session_count"`
@@ -133,6 +134,7 @@ type SessionItem struct {
 	StartTime       string `json:"start_time"`
 	DurationSeconds int64  `json:"duration_seconds"`
 	ProcessName     string `json:"process_name"`
+	AppName         string `json:"app_name"`
 	WindowTitle     string `json:"window_title"`
 	Domain          string `json:"domain"`
 	IsIdle          bool   `json:"is_idle"`
@@ -143,6 +145,7 @@ type ExplorerSnapshot struct {
 	Online         bool
 	Paused         bool
 	CurrentProcess string
+	CurrentApp     string
 	CurrentTitle   string
 	CurrentURL     string
 	IsIdle         bool
@@ -172,6 +175,7 @@ func (c *Client) FetchAll(days int, selectedDate string, search string) (*Explor
 		Engine struct {
 			Paused         bool   `json:"paused"`
 			CurrentProcess string `json:"current_process"`
+			CurrentApp     string `json:"current_app"`
 			CurrentTitle   string `json:"current_title"`
 			CurrentURL     string `json:"current_url"`
 			IsIdle         bool   `json:"is_idle"`
@@ -219,6 +223,7 @@ func (c *Client) FetchAll(days int, selectedDate string, search string) (*Explor
 		Online:         true,
 		Paused:         statusResp.Engine.Paused,
 		CurrentProcess: statusResp.Engine.CurrentProcess,
+		CurrentApp:     statusResp.Engine.CurrentApp,
 		CurrentTitle:   statusResp.Engine.CurrentTitle,
 		CurrentURL:     statusResp.Engine.CurrentURL,
 		IsIdle:         statusResp.Engine.IsIdle,

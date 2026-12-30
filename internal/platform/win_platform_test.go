@@ -37,6 +37,20 @@ func TestWindowsMonitorAndUIAInit(t *testing.T) {
 		t.Fatalf("UIA Extract failed: %v", err)
 	}
 	t.Logf("UIA Extract completed cleanly: title=%q url=%q", res.PageTitle, res.URL)
+
+	// Exercise Windows PE version.dll display name lookup against a standard system binary.
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	notepadPath := filepath.Join(sysRoot, "System32", "notepad.exe")
+	if _, err := os.Stat(notepadPath); err == nil {
+		desc := readExecutableDisplayName(notepadPath)
+		if desc == "" {
+			t.Fatalf("expected non-empty PE version description for %s", notepadPath)
+		}
+		t.Logf("PE version description for notepad.exe: %q", desc)
+	}
 }
 
 func TestProtectedDesktopShortcut(t *testing.T) {

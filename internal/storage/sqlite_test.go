@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -183,5 +184,73 @@ func TestDisplayZoneAndDailySummaryBoundaries(t *testing.T) {
 	}
 	if wantDatePlus == wantDateMinus {
 		t.Fatalf("expected different local dates for UTC+2 and UTC-5 around UTC midnight")
+	}
+}
+
+func TestAppNameGroupingAndLegacyBackfill(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Simulate a v1.2.x database created before the app_name column existed.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	now := time.Now().UTC()
+	t1 := FormatTime(now.Add(-20 * time.Minute))
+	t2 := FormatTime(now.Add(-10 * time.Minute))
+	t3 := FormatTime(now.Add(-5 * time.Minute))
+
+	_, err = rawDB.Exec(`
+		CREATE TABLE activity_sessions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			start_time TEXT NOT NULL,
+			end_time TEXT NOT NULL,
+			duration_seconds INTEGER NOT NULL DEFAULT 0,
+			process_name TEXT NOT NULL,
+			executable_path TEXT NOT NULL DEFAULT '',
+			window_title TEXT NOT NULL DEFAULT '',
+			url TEXT NOT NULL DEFAULT '',
+			domain TEXT NOT NULL DEFAULT '',
+			is_idle INTEGER NOT NULL DEFAULT 0,
+			is_incognito INTEGER NOT NULL DEFAULT 0,
+			tracking_source TEXT NOT NULL DEFAULT 'win_hook',
+			monitor_id TEXT NOT NULL DEFAULT '',
+			is_closed INTEGER NOT NULL DEFAULT 0
+		);
+		INSERT INTO activity_sessions (start_time, end_time, duration_seconds, process_name, window_title, is_closed)
+		VALUES
+			(?, ?, 600, 'javaw.exe', 'Minecraft 1.21.4 - Multiplayer', 1),
+			(?, ?, 200, 'javaw.exe', 'RuneLite - Player', 1),
+			(?, ?, 120, 'msedge.exe', 'Zebra Old Page', 1),
+			(?, ?, 180, 'msedge.exe', 'Alpha Latest Page', 1);
+	`, t1, t2, t2, t3, t1, t2, t2, t3)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Re-open through Store.Open: should migrate app_name and backfill existing rows.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db failed: %v", err)
+	}
+	defer st.Close()
+
+	apps, err := st.GetAppUsageTotals(now.Add(-time.Hour), now.Add(time.Minute), 20)
+	if err != nil {
+		t.Fatalf("GetAppUsageTotals failed: %v", err)
+	}
+	if len(apps) != 3 {
+		t.Fatalf("expected 3 grouped apps (Minecraft, Microsoft Edge, RuneLite), got %d: %+v", len(apps), apps)
+	}
+	if apps[0].AppName != "Minecraft" || apps[0].TotalSeconds != 600 {
+		t.Fatalf("expected top app Minecraft (600s), got %+v", apps[0])
+	}
+	if apps[1].AppName != "Microsoft Edge" || apps[1].TotalSeconds != 300 || apps[1].LastWindowTitle != "Alpha Latest Page" {
+		t.Fatalf("expected second app Microsoft Edge (300s, latest title 'Alpha Latest Page'), got %+v", apps[1])
+	}
+	if apps[2].AppName != "RuneLite" || apps[2].TotalSeconds != 200 {
+		t.Fatalf("expected third app RuneLite (200s), got %+v", apps[2])
 	}
 }

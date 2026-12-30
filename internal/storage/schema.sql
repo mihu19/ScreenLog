@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS activity_sessions (
     end_time           TEXT    NOT NULL, -- UTC: YYYY-MM-DD HH:MM:SS
     duration_seconds   INTEGER NOT NULL DEFAULT 0,
     process_name       TEXT    NOT NULL, -- e.g. chrome.exe, Code.exe, IDLE
+    app_name           TEXT    NOT NULL DEFAULT '', -- human-readable name e.g. Google Chrome, Minecraft
     executable_path    TEXT    NOT NULL DEFAULT '',
     window_title       TEXT    NOT NULL DEFAULT '',
     url                TEXT    NOT NULL DEFAULT '',
