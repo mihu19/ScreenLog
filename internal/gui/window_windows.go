@@ -65,8 +65,10 @@ var (
 	procBitBlt                 = gdi32.NewProc("BitBlt")
 	procCreateSolidBrush       = gdi32.NewProc("CreateSolidBrush")
 	procCreatePen              = gdi32.NewProc("CreatePen")
+	procGetStockObject         = gdi32.NewProc("GetStockObject")
 	procRoundRect              = gdi32.NewProc("RoundRect")
 	procRectangle              = gdi32.NewProc("Rectangle")
+	procEllipse                = gdi32.NewProc("Ellipse")
 	procMoveToEx               = gdi32.NewProc("MoveToEx")
 	procLineTo                 = gdi32.NewProc("LineTo")
 	procSetBkMode              = gdi32.NewProc("SetBkMode")
@@ -136,6 +138,7 @@ const (
 	idcHand  = 32649
 
 	transparentBk    = 1
+	nullBrushStock   = 5 // NULL_BRUSH
 	srcCopy          = 0x00CC0020
 	psSolid          = 0
 	cleartypeQuality = 5
@@ -173,8 +176,15 @@ var (
 	colSelFill    = rgb(204, 232, 255) // #CCE8FF explorer selected item
 	colHoverFill  = rgb(229, 243, 255) // #E5F3FF explorer hover item
 	colAccentBlue = rgb(0, 120, 212)   // #0078D4 Windows blue accent
-	colFolderGold = rgb(232, 185, 58)  // classic Windows Explorer folder gold
-	colFolderEdge = rgb(204, 152, 28)
+	colIconBlueLt = rgb(147, 197, 253) // #93C5FD soft blue bar fill
+	colIconIndigo = rgb(59, 91, 219)   // #3B5BDB apps grid icon
+	colIconIndLt  = rgb(219, 228, 255) // #DBE4FF apps grid fill
+	colIconGlobe  = rgb(2, 132, 199)   // #0284C7 web globe outline
+	colIconGlbLt  = rgb(224, 242, 254) // #E0F2FE web globe fill
+	colIconHist   = rgb(180, 83, 9)    // #B45309 history clock outline
+	colIconHistLt = rgb(254, 243, 199) // #FEF3C7 history clock fill
+	colIconSess   = rgb(16, 124, 16)   // #107C10 sessions list accent
+	colIconSessLt = rgb(134, 239, 172) // #86EFAC sessions list soft bar
 	colGreen      = rgb(16, 124, 16)   // Fluent green
 	colGreenBg    = rgb(223, 246, 221)
 	colAmber      = rgb(157, 93, 0)
@@ -1154,12 +1164,70 @@ func (a *explorerWindow) drawText(hdc uintptr, text string, rc winRect, font uin
 	procSelectObject.Call(hdc, oldF)
 }
 
-// drawFolderIcon paints a crisp classic Windows Explorer mini folder glyph.
-func (a *explorerWindow) drawFolderIcon(hdc uintptr, x, y int32) {
-	tab := winRect{x, y + a.s(1), x + a.s(7), y + a.s(5)}
-	body := winRect{x, y + a.s(3), x + a.s(15), y + a.s(13)}
-	a.drawBorderBox(hdc, tab, a.s(2), colFolderGold, colFolderEdge)
-	a.drawBorderBox(hdc, body, a.s(2), colFolderGold, colFolderEdge)
+func (a *explorerWindow) drawEllipse(hdc uintptr, rc winRect, fillCol, borderCol uintptr, hollow bool) {
+	var brush uintptr
+	if hollow {
+		brush, _, _ = procGetStockObject.Call(nullBrushStock)
+	} else {
+		brush, _, _ = procCreateSolidBrush.Call(fillCol)
+	}
+	pen, _, _ := procCreatePen.Call(psSolid, 1, borderCol)
+	oldB, _, _ := procSelectObject.Call(hdc, brush)
+	oldP, _, _ := procSelectObject.Call(hdc, pen)
+	procEllipse.Call(hdc, uintptr(rc.Left), uintptr(rc.Top), uintptr(rc.Right), uintptr(rc.Bottom))
+	procSelectObject.Call(hdc, oldB)
+	procSelectObject.Call(hdc, oldP)
+	if !hollow {
+		procDeleteObject.Call(brush)
+	}
+	procDeleteObject.Call(pen)
+}
+
+// drawNavIcon paints a distinct, DPI-scaled vector icon matching each navigation view.
+func (a *explorerWindow) drawNavIcon(hdc uintptr, navID string, x, y int32) {
+	switch navID {
+	case "overview":
+		// Bar chart / dashboard icon
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(7), x + a.s(5), y + a.s(13)}, a.s(1), colIconBlueLt, colAccentBlue)
+		a.drawBorderBox(hdc, winRect{x + a.s(6), y + a.s(2), x + a.s(10), y + a.s(13)}, a.s(1), colAccentBlue, colAccentBlue)
+		a.drawBorderBox(hdc, winRect{x + a.s(11), y + a.s(5), x + a.s(15), y + a.s(13)}, a.s(1), colIconBlueLt, colAccentBlue)
+		a.drawLine(hdc, x, y+a.s(13), x+a.s(15), y+a.s(13), colAccentBlue)
+
+	case "apps":
+		// 2x2 application grid icon
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(1), x + a.s(7), y + a.s(7)}, a.s(2), colIconIndLt, colIconIndigo)
+		a.drawBorderBox(hdc, winRect{x + a.s(9), y + a.s(1), x + a.s(15), y + a.s(7)}, a.s(2), colIconIndigo, colIconIndigo)
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(8), x + a.s(7), y + a.s(14)}, a.s(2), colIconIndLt, colIconIndigo)
+		a.drawBorderBox(hdc, winRect{x + a.s(9), y + a.s(8), x + a.s(15), y + a.s(14)}, a.s(2), colIconIndLt, colIconIndigo)
+
+	case "domains":
+		// Web globe icon (circle + meridian + equator)
+		a.drawEllipse(hdc, winRect{x + a.s(1), y, x + a.s(15), y + a.s(14)}, colIconGlbLt, colIconGlobe, false)
+		a.drawEllipse(hdc, winRect{x + a.s(5), y, x + a.s(11), y + a.s(14)}, 0, colIconGlobe, true)
+		a.drawLine(hdc, x+a.s(1), y+a.s(7), x+a.s(14), y+a.s(7), colIconGlobe)
+
+	case "browser":
+		// History clock icon (circle + hands)
+		a.drawEllipse(hdc, winRect{x + a.s(1), y, x + a.s(15), y + a.s(14)}, colIconHistLt, colIconHist, false)
+		cx := x + a.s(8)
+		cy := y + a.s(7)
+		a.drawLine(hdc, cx, cy, cx, y+a.s(3), colIconHist)
+		a.drawLine(hdc, cx, cy, cx+a.s(3), cy+a.s(2), colIconHist)
+
+	case "sessions":
+		// Chronological activity list / timeline icon
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(1), x + a.s(4), y + a.s(4)}, a.s(1), colIconSess, colIconSess)
+		a.drawBorderBox(hdc, winRect{x + a.s(6), y + a.s(2), x + a.s(15), y + a.s(4)}, a.s(1), colIconSessLt, colIconSess)
+
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(6), x + a.s(4), y + a.s(9)}, a.s(1), colIconSess, colIconSess)
+		a.drawBorderBox(hdc, winRect{x + a.s(6), y + a.s(7), x + a.s(13), y + a.s(9)}, a.s(1), colIconSessLt, colIconSess)
+
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(11), x + a.s(4), y + a.s(14)}, a.s(1), colIconSess, colIconSess)
+		a.drawBorderBox(hdc, winRect{x + a.s(6), y + a.s(12), x + a.s(15), y + a.s(14)}, a.s(1), colIconSessLt, colIconSess)
+
+	default:
+		a.drawBorderBox(hdc, winRect{x + a.s(1), y + a.s(1), x + a.s(14), y + a.s(13)}, a.s(2), colSelFill, colAccentBlue)
+	}
 }
 
 func (a *explorerWindow) drawToolbarBtn(hdc uintptr, id, label string, x, y, w, h int32, active bool) int32 {
@@ -1287,7 +1355,7 @@ func (a *explorerWindow) paint() {
 	searchW := a.searchBoxW()
 	addrRc := winRect{a.s(12), addrTop + a.s(5), w - searchW - a.s(22), addrTop + addrH - a.s(5)}
 	a.drawBorderBox(memDC, addrRc, a.s(4), colWhite, colInputBord)
-	a.drawFolderIcon(memDC, addrRc.Left+a.s(8), addrRc.Top+a.s(6))
+	a.drawNavIcon(memDC, nav, addrRc.Left+a.s(8), addrRc.Top+a.s(6))
 
 	crumb := fmt.Sprintf("ScreenLog   >   %s", a.activeNavLabel(nav))
 	if selDate != "" {
@@ -1304,9 +1372,7 @@ func (a *explorerWindow) paint() {
 	a.fillBox(memDC, winRect{0, bodyTop, navW, bodyBot}, colChromeBg)
 	a.drawLine(memDC, navW, bodyTop, navW, bodyBot, colBorder)
 
-	a.drawText(memDC, "Quick access", winRect{a.s(14), bodyTop + a.s(10), navW - a.s(10), bodyTop + a.s(28)}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine)
-
-	ny := bodyTop + a.s(32)
+	ny := bodyTop + a.s(10)
 	rowH := a.s(30)
 	for _, entry := range navEntries {
 		itemRc := winRect{a.s(6), ny, navW - a.s(6), ny + rowH}
@@ -1321,7 +1387,7 @@ func (a *explorerWindow) paint() {
 			a.drawBorderBox(memDC, itemRc, a.s(4), colHoverFill, colHoverFill)
 		}
 
-		a.drawFolderIcon(memDC, itemRc.Left+a.s(10), itemRc.Top+a.s(8))
+		a.drawNavIcon(memDC, entry.id, itemRc.Left+a.s(10), itemRc.Top+a.s(8))
 		f := a.fontUI
 		if isActive {
 			f = a.fontUIBold
