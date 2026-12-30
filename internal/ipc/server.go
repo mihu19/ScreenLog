@@ -265,7 +265,7 @@ func parseTimeRange(r *http.Request, defaultDays int) (time.Time, time.Time, int
 	to := now.Add(time.Minute)
 	if toStr := r.URL.Query().Get("to"); toStr != "" {
 		if t, err := time.ParseInLocation("2006-01-02", toStr, storage.DisplayZone); err == nil {
-			to = t.Add(24*time.Hour - time.Second).UTC()
+			to = t.AddDate(0, 0, 1).Add(-time.Second).UTC()
 		}
 	}
 	return from, to, days

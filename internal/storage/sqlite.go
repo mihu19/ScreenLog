@@ -25,14 +25,37 @@ var schemaSQL string
 // SQLiteTimeFormat is UTC YYYY-MM-DD HH:MM:SS, directly comparable with SQLite datetime('now', '-30 days').
 const SQLiteTimeFormat = "2006-01-02 15:04:05"
 
-// DisplayZone is fixed UTC+2 used for all user-facing dates and timestamps.
-var DisplayZone = time.FixedZone("UTC+2", 2*3600)
+// DisplayZone is the computer's local timezone used for all user-facing dates and timestamps.
+var DisplayZone = time.Local
 
 func FormatTime(t time.Time) string {
 	return t.UTC().Format(SQLiteTimeFormat)
 }
 
-// FormatDisplayTime converts a stored UTC SQLite timestamp into UTC+2.
+// DisplayZoneLabel returns a compact UTC offset label (e.g. "UTC", "UTC+2", "UTC-5", "UTC+5:30")
+// for DisplayZone at time t.
+func DisplayZoneLabel(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	_, offset := t.In(DisplayZone).Zone()
+	if offset == 0 {
+		return "UTC"
+	}
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	hours := offset / 3600
+	mins := (offset % 3600) / 60
+	if mins == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, hours)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, mins)
+}
+
+// FormatDisplayTime converts a stored UTC SQLite timestamp into the computer's local timezone.
 func FormatDisplayTime(utcStr string) string {
 	if utcStr == "" {
 		return ""
@@ -416,62 +439,58 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 	if days <= 0 || days > 30 {
 		days = 30
 	}
-	modifier := fmt.Sprintf("-%d days", days)
+
+	now := time.Now()
+	cutoff := now.UTC().AddDate(0, 0, -days)
+	nowLocal := now.In(DisplayZone)
+	cutoffLocal := cutoff.In(DisplayZone)
+
+	todayLocal := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, DisplayZone)
+	firstDayLocal := time.Date(cutoffLocal.Year(), cutoffLocal.Month(), cutoffLocal.Day(), 0, 0, 0, 0, DisplayZone)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rows, err := s.db.Query(`
-		SELECT
-			substr(datetime(start_time, '+2 hours'), 1, 10) AS day,
-			COALESCE(SUM(CASE WHEN is_idle = 0 THEN duration_seconds ELSE 0 END), 0) AS active_sec,
-			COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0) AS idle_sec,
-			COUNT(*) AS sess_cnt
-		FROM activity_sessions
-		WHERE start_time >= datetime('now', ?) AND LOWER(process_name) != 'screenlog-gui.exe'
-		GROUP BY day
-		ORDER BY day DESC`, modifier)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	var out []DailySummary
+	for cur := todayLocal; !cur.Before(firstDayLocal); cur = cur.AddDate(0, 0, -1) {
+		dayStartStr := FormatTime(cur.UTC())
+		dayEndStr := FormatTime(cur.AddDate(0, 0, 1).UTC())
 
-	byDay := make(map[string]*DailySummary)
-	var order []string
-	for rows.Next() {
 		var d DailySummary
-		if err := rows.Scan(&d.Date, &d.ActiveSeconds, &d.IdleSeconds, &d.SessionCount); err != nil {
+		d.Date = cur.Format("2006-01-02")
+		err := s.db.QueryRow(`
+			SELECT
+				COALESCE(SUM(CASE WHEN is_idle = 0 THEN duration_seconds ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0),
+				COUNT(*)
+			FROM activity_sessions
+			WHERE start_time >= ? AND start_time < ? AND LOWER(process_name) != 'screenlog-gui.exe'`,
+			dayStartStr, dayEndStr,
+		).Scan(&d.ActiveSeconds, &d.IdleSeconds, &d.SessionCount)
+		if err != nil {
 			return nil, err
 		}
-		cp := d
-		byDay[d.Date] = &cp
-		order = append(order, d.Date)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+		if d.SessionCount == 0 {
+			continue
+		}
 
-	for _, day := range order {
-		var topProc string
 		_ = s.db.QueryRow(`
 			SELECT process_name
 			FROM activity_sessions
-			WHERE substr(datetime(start_time, '+2 hours'), 1, 10) = ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
+			WHERE start_time >= ? AND start_time < ? AND is_idle = 0 AND LOWER(process_name) != 'screenlog-gui.exe'
 			GROUP BY process_name
 			ORDER BY SUM(duration_seconds) DESC
-			LIMIT 1`, day).Scan(&topProc)
-		byDay[day].TopProcess = topProc
+			LIMIT 1`, dayStartStr, dayEndStr).Scan(&d.TopProcess)
 
 		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM browser_events WHERE substr(datetime(timestamp, '+2 hours'), 1, 10) = ?`, day).Scan(&byDay[day].BrowserEvents)
+			SELECT COUNT(*) FROM browser_events WHERE timestamp >= ? AND timestamp < ?`,
+			dayStartStr, dayEndStr).Scan(&d.BrowserEvents)
 
 		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM tamper_events WHERE substr(datetime(timestamp, '+2 hours'), 1, 10) = ?`, day).Scan(&byDay[day].TamperEventCnt)
-	}
+			SELECT COUNT(*) FROM tamper_events WHERE timestamp >= ? AND timestamp < ?`,
+			dayStartStr, dayEndStr).Scan(&d.TamperEventCnt)
 
-	out := make([]DailySummary, 0, len(order))
-	for _, day := range order {
-		out = append(out, *byDay[day])
+		out = append(out, d)
 	}
 	return out, nil
 }

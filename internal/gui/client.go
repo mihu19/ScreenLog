@@ -14,11 +14,34 @@ const (
 	sqliteTimeLayout = "2006-01-02 15:04:05"
 )
 
-// DisplayTZ is fixed UTC+2 for all timestamps displayed in the ScreenLog GUI.
-var DisplayTZ = time.FixedZone("UTC+2", 2*3600)
+// DisplayTZ is the computer's local timezone for all timestamps displayed in the ScreenLog GUI.
+var DisplayTZ = time.Local
 
-// FormatUTCPlus2 converts a stored UTC timestamp string ("2006-01-02 15:04:05") to UTC+2.
-func FormatUTCPlus2(utcStr string) string {
+// TimezoneLabel returns a compact UTC offset label (e.g. "UTC", "UTC+2", "UTC-5", "UTC+5:30")
+// for DisplayTZ at time t.
+func TimezoneLabel(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	_, offset := t.In(DisplayTZ).Zone()
+	if offset == 0 {
+		return "UTC"
+	}
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	hours := offset / 3600
+	mins := (offset % 3600) / 60
+	if mins == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, hours)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, mins)
+}
+
+// FormatLocalTime converts a stored UTC timestamp string ("2006-01-02 15:04:05") to the computer's local timezone.
+func FormatLocalTime(utcStr string) string {
 	if utcStr == "" {
 		return ""
 	}

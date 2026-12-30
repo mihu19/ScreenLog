@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -329,7 +330,7 @@ type explorerWindow struct {
 	mu           sync.Mutex
 	activeNav    string
 	rangeDays    int
-	selectedDate string // "" for rolling range, or "YYYY-MM-DD" (UTC+2) for a specific day
+	selectedDate string // "" for rolling range, or "YYYY-MM-DD" (local time) for a specific day
 	appSortBy    string // "time", "date", "name", "sessions"
 	appSortDesc  bool
 	searchText   string
@@ -627,10 +628,11 @@ func (a *explorerWindow) refreshAsync() {
 }
 
 func (a *explorerWindow) columnsForNav(nav string) []colSpec {
+	tz := TimezoneLabel(time.Now())
 	switch nav {
 	case "overview":
 		return []colSpec{
-			{title: "Date (UTC+2)", width: a.s(120)},
+			{title: "Date (" + tz + ")", width: a.s(130)},
 			{title: "Active Time", width: a.s(120), right: true},
 			{title: "Idle Time", width: a.s(110), right: true},
 			{title: "Top Application", width: a.s(260)},
@@ -655,7 +657,7 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 			{title: "Active Time" + arrow("time"), width: a.s(105), right: true},
 			{title: "Share", width: a.s(70), right: true},
 			{title: "Sessions" + arrow("sessions"), width: a.s(78), right: true},
-			{title: "Last Used (UTC+2)" + arrow("date"), width: a.s(155)},
+			{title: "Last Used (" + tz + ")" + arrow("date"), width: a.s(165)},
 			{title: "Recent Window Title", width: a.s(240)},
 		}
 	case "domains":
@@ -666,7 +668,7 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 		}
 	case "browser":
 		return []colSpec{
-			{title: "Time (UTC+2)", width: a.s(145)},
+			{title: "Time (" + tz + ")", width: a.s(155)},
 			{title: "Browser", width: a.s(85)},
 			{title: "Page Title", width: a.s(260)},
 			{title: "URL", width: a.s(310)},
@@ -674,7 +676,7 @@ func (a *explorerWindow) columnsForNav(nav string) []colSpec {
 		}
 	case "sessions":
 		return []colSpec{
-			{title: "Start (UTC+2)", width: a.s(145)},
+			{title: "Start (" + tz + ")", width: a.s(155)},
 			{title: "Duration", width: a.s(90), right: true},
 			{title: "Process", width: a.s(150)},
 			{title: "Window / Tab Title", width: a.s(270)},
@@ -801,7 +803,7 @@ func (a *explorerWindow) populateListView() {
 			if strings.EqualFold(item.ProcessName, "screenlog-gui.exe") {
 				continue
 			}
-			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle, FormatUTCPlus2(item.LastUsed)) {
+			if !matchesSearch(q, item.ProcessName, item.LastWindowTitle, FormatLocalTime(item.LastUsed)) {
 				continue
 			}
 			apps = append(apps, item)
@@ -829,7 +831,7 @@ func (a *explorerWindow) populateListView() {
 				FormatDuration(item.TotalSeconds),
 				fmt.Sprintf("%.1f%%", item.Percentage),
 				strconv.FormatInt(item.SessionCount, 10),
-				FormatUTCPlus2(item.LastUsed),
+				FormatLocalTime(item.LastUsed),
 				item.LastWindowTitle,
 			})
 			row++
@@ -848,7 +850,7 @@ func (a *explorerWindow) populateListView() {
 		}
 	case "browser":
 		for _, ev := range snap.Browser {
-			ts := FormatUTCPlus2(ev.Timestamp)
+			ts := FormatLocalTime(ev.Timestamp)
 			if !matchesSearch(q, ts, ev.Browser, ev.PageTitle, ev.URL, ev.Domain) {
 				continue
 			}
@@ -870,7 +872,7 @@ func (a *explorerWindow) populateListView() {
 			if strings.EqualFold(sess.ProcessName, "screenlog-gui.exe") {
 				continue
 			}
-			ts := FormatUTCPlus2(sess.StartTime)
+			ts := FormatLocalTime(sess.StartTime)
 			if !matchesSearch(q, ts, sess.ProcessName, sess.WindowTitle, sess.Domain) {
 				continue
 			}
@@ -1382,9 +1384,10 @@ func (a *explorerWindow) paint() {
 	}
 	a.drawText(memDC, leftStat, winRect{a.s(12), bodyBot, w - a.s(190), h}, a.fontSmall, colMuted, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
-	rightStat := "UTC+2"
+	tzLabel := TimezoneLabel(time.Now())
+	rightStat := tzLabel
 	if snap != nil && snap.Online {
-		rightStat = "Updated " + snap.UpdatedAt.Format("15:04:05") + " (UTC+2)"
+		rightStat = "Updated " + snap.UpdatedAt.Format("15:04:05") + " (" + TimezoneLabel(snap.UpdatedAt) + ")"
 	}
 	a.drawText(memDC, rightStat, winRect{w - a.s(215), bodyBot, w - a.s(12), h}, a.fontSmall, colMuted, dtRight|dtVCenter|dtSingleLine)
 

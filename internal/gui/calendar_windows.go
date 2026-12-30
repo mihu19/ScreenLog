@@ -53,7 +53,7 @@ type calendarPopup struct {
 	hoverIdx  int
 }
 
-func utcPlus2Today() time.Time {
+func localToday() time.Time {
 	now := time.Now().In(DisplayTZ)
 	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, DisplayTZ)
 }
@@ -82,7 +82,7 @@ func (a *explorerWindow) toggleCalendarPopup(anchor winRect) {
 		}
 	}
 
-	today := utcPlus2Today()
+	today := localToday()
 	minDate := today.AddDate(0, 0, -30)
 
 	viewY, viewM := today.Year(), today.Month()
@@ -226,7 +226,7 @@ func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 					cal.owner.setSelectedDate(h.date)
 					procDestroyWindow.Call(hwnd)
 				case "today":
-					cal.owner.setSelectedDate(utcPlus2Today().Format("2006-01-02"))
+					cal.owner.setSelectedDate(localToday().Format("2006-01-02"))
 					procDestroyWindow.Call(hwnd)
 				case "clear":
 					cal.owner.clearSelectedDate()

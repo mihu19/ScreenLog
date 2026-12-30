@@ -640,6 +640,7 @@ func cmdReport(args []string) error {
 
 	now := time.Now().UTC()
 	from := now.AddDate(0, 0, -*days)
+	tzLabel := storage.DisplayZoneLabel(time.Now())
 
 	switch *view {
 	case "summary":
@@ -647,10 +648,10 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-12s %-10s %-10s %-22s %-8s %-6s\n", "DATE (UTC+2)", "ACTIVE", "IDLE", "TOP APP", "TABS", "ALERTS")
-		fmt.Println(strings.Repeat("-", 74))
+		fmt.Printf("%-16s %-10s %-10s %-22s %-8s %-6s\n", "DATE ("+tzLabel+")", "ACTIVE", "IDLE", "TOP APP", "TABS", "ALERTS")
+		fmt.Println(strings.Repeat("-", 78))
 		for _, r := range rows {
-			fmt.Printf("%-12s %-10s %-10s %-22s %-8d %-6d\n",
+			fmt.Printf("%-16s %-10s %-10s %-22s %-8d %-6d\n",
 				r.Date, fmtDur(r.ActiveSeconds), fmtDur(r.IdleSeconds), trunc(r.TopProcess, 20), r.BrowserEvents, r.TamperEventCnt)
 		}
 	case "apps":
@@ -658,10 +659,10 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-24s %-10s %-8s %-6s %-19s %s\n", "PROCESS", "ACTIVE", "SHARE", "SESS", "LAST USED (UTC+2)", "RECENT WINDOW")
-		fmt.Println(strings.Repeat("-", 104))
+		fmt.Printf("%-24s %-10s %-8s %-6s %-22s %s\n", "PROCESS", "ACTIVE", "SHARE", "SESS", "LAST USED ("+tzLabel+")", "RECENT WINDOW")
+		fmt.Println(strings.Repeat("-", 107))
 		for _, r := range rows {
-			fmt.Printf("%-24s %-10s %6.1f%%  %-6d %-19s %s\n",
+			fmt.Printf("%-24s %-10s %6.1f%%  %-6d %-22s %s\n",
 				trunc(r.ProcessName, 23), fmtDur(r.TotalSeconds), r.Percentage, r.SessionCount, storage.FormatDisplayTime(r.LastUsed), trunc(r.LastWindowTitle, 36))
 		}
 	case "browser":
@@ -669,7 +670,7 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-19s %-8s %-11s %-28s %s\n", "TIME (UTC+2)", "BROWSER", "SOURCE", "TITLE", "URL")
+		fmt.Printf("%-19s %-8s %-11s %-28s %s\n", "TIME ("+tzLabel+")", "BROWSER", "SOURCE", "TITLE", "URL")
 		fmt.Println(strings.Repeat("-", 102))
 		for _, r := range rows {
 			fmt.Printf("%-19s %-8s %-11s %-28s %s\n",
@@ -680,7 +681,7 @@ func cmdReport(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%-19s %-9s %-24s %s\n", "TIME (UTC+2)", "SEVERITY", "EVENT", "DETAILS")
+		fmt.Printf("%-19s %-9s %-24s %s\n", "TIME ("+tzLabel+")", "SEVERITY", "EVENT", "DETAILS")
 		fmt.Println(strings.Repeat("-", 96))
 		for _, r := range rows {
 			fmt.Printf("%-19s %-9s %-24s %s\n", storage.FormatDisplayTime(r.Timestamp), r.Severity, r.EventType, r.Details)
