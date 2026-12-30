@@ -29,6 +29,7 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $IcaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
+$TakeownExe = Join-Path $env:SystemRoot "System32\takeown.exe"
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -36,26 +37,41 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Invoke-SystemTool {
+    param([string]$ExePath, [string[]]$ArgsList)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $ExePath @ArgsList 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($code -ne 0) {
+        throw "$([IO.Path]::GetFileName($ExePath)) failed (exit $code): $($out -join ' ')"
+    }
+}
+
 function Invoke-SystemIcacls {
     param([string[]]$ArgsList)
-    $out = & $IcaclsExe @ArgsList 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed (exit $LASTEXITCODE): $($out -join ' ')"
-    }
+    Invoke-SystemTool -ExePath $IcaclsExe -ArgsList $ArgsList
 }
 
 function Set-HardenedInstallDirACLs {
     param([string]$Dir)
-    $badLink = Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
+    $children = @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue)
+    $badLink = $children | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
     if ($badLink) {
         throw "Refusing to harden directory containing reparse point: $($badLink.FullName)"
     }
-    Invoke-SystemIcacls @($Dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C")
-    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files, which strips file ACEs).
+    # Reclaim Administrators ownership via takeown.exe (uses SeTakeOwnershipPrivilege; works even on empty-DACL files).
+    Invoke-SystemTool -ExePath $TakeownExe -ArgsList @("/F", $Dir, "/A")
+    foreach ($c in $children) {
+        Invoke-SystemTool -ExePath $TakeownExe -ArgsList @("/F", $c.FullName, "/A")
+    }
+    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files).
     Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX")
-    $hasChildren = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count -gt 0
-    if ($hasChildren) {
+    if ($children.Count -gt 0) {
         Invoke-SystemIcacls @("$Dir\*", "/L", "/reset", "/T", "/C")
     }
 }

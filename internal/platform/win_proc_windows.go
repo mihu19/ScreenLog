@@ -201,17 +201,38 @@ func runSystemIcacls(args ...string) error {
 	return nil
 }
 
-// assertNoChildReparsePoints ensures no file or subdirectory inside dir is a symlink/junction.
-func assertNoChildReparsePoints(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+func runSystemTakeown(path string) error {
+	cmd := exec.Command(systemToolPath("takeown.exe"), "/F", path, "/A")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("takeown %s: %w (%s)", path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// takeOwnershipTree reclaims BUILTIN\Administrators ownership on dir and all non-reparse children
+// using takeown.exe (which enables SeTakeOwnershipPrivilege, working even on empty-DACL files).
+func takeOwnershipTree(dir string) error {
+	var targets []string
+	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if IsReparsePoint(p) {
 			return fmt.Errorf("refusing to harden directory containing reparse point: %s", p)
 		}
+		targets = append(targets, p)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	for _, p := range targets {
+		if err := runSystemTakeown(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resetChildACLs re-enables clean NTFS inheritance from the locked parent dir onto all existing
@@ -255,12 +276,9 @@ func VerifyAdminOnlyInstallDir(exePath string) error {
 	if !allowed {
 		return fmt.Errorf("service binary must be installed under Program Files (got %s)", abs)
 	}
-	if err := assertNoChildReparsePoints(dir); err != nil {
-		return err
-	}
 
-	// Reclaim ownership, lock parent directory ACL (NO /T with (OI)(CI)), then reset child inheritance.
-	if err := runSystemIcacls(dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C"); err != nil {
+	// Reclaim ownership (SeTakeOwnershipPrivilege), lock parent directory ACL (NO /T), then reset child inheritance.
+	if err := takeOwnershipTree(dir); err != nil {
 		return err
 	}
 	if err := runSystemIcacls(
@@ -289,12 +307,7 @@ func LockDataDirACLs(dir string) error {
 	if !IsElevated() {
 		return fmt.Errorf("elevation required to harden NTFS ACLs on %s", dir)
 	}
-	if err := assertNoChildReparsePoints(dir); err != nil {
-		return err
-	}
-	// Reclaim ownership first so a standard user who pre-created C:\ProgramData\TimeTracker
-	// loses implicit WRITE_DAC rights.
-	if err := runSystemIcacls(dir, "/L", "/setowner", "*S-1-5-32-544", "/T", "/C"); err != nil {
+	if err := takeOwnershipTree(dir); err != nil {
 		return err
 	}
 	if err := runSystemIcacls(
