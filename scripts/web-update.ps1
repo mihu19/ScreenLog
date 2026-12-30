@@ -141,8 +141,13 @@ if (-not $PortableUserMode) {
     }
 }
 
-$TargetDir = [IO.Path]::GetFullPath((if ($PortableUserMode) { $PortableDir } else { $InstallDir })).TrimEnd('\')
-$ActiveDataDir = [IO.Path]::GetFullPath((if ($PortableUserMode) { Join-Path $PortableDir "data" } else { $DataDir })).TrimEnd('\')
+if ($PortableUserMode) {
+    $TargetDir = [IO.Path]::GetFullPath($PortableDir).TrimEnd('\')
+    $ActiveDataDir = [IO.Path]::GetFullPath((Join-Path $PortableDir "data")).TrimEnd('\')
+} else {
+    $TargetDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $ActiveDataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
+}
 $InstalledExe = Join-Path $TargetDir "timetracker.exe"
 
 if (-not (Test-Path -LiteralPath $InstalledExe)) {
