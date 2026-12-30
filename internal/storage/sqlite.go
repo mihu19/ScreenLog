@@ -24,18 +24,40 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// SQLiteTimeFormat is UTC YYYY-MM-DD HH:MM:SS, directly comparable with SQLite datetime('now', '-30 days').
-const SQLiteTimeFormat = "2006-01-02 15:04:05"
+const (
+	SQLiteTimeFormat = "2006-01-02 15:04:05"
 
-// DisplayZone is the computer's local timezone used for all user-facing dates and timestamps.
+	excludeSelfGUISQL = `NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))`
+	upsertMetaSQL     = `INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+)
+
 var DisplayZone = time.Local
+
+var sensitiveQueryParamSubstrings = []string{
+	"token", "secret", "password", "passwd", "pwd", "apikey", "api_key",
+	"auth", "session", "sid", "sig", "signature", "jwt", "oauth", "credential",
+	"reset", "key", "nonce", "state", "code",
+}
+
+var harmlessQueryParams = map[string]struct{}{
+	"v":            {},
+	"q":            {},
+	"query":        {},
+	"search":       {},
+	"lang":         {},
+	"tab":          {},
+	"page":         {},
+	"sort":         {},
+	"filter":       {},
+	"keycode":      {},
+	"zipcode":      {},
+	"country_code": {},
+}
 
 func FormatTime(t time.Time) string {
 	return t.UTC().Format(SQLiteTimeFormat)
 }
 
-// DisplayZoneLabel returns a compact UTC offset label (e.g. "UTC", "UTC+2", "UTC-5", "UTC+5:30")
-// for DisplayZone at time t.
 func DisplayZoneLabel(t time.Time) string {
 	if t.IsZero() {
 		t = time.Now()
@@ -57,7 +79,6 @@ func DisplayZoneLabel(t time.Time) string {
 	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, mins)
 }
 
-// FormatDisplayTime converts a stored UTC SQLite timestamp into the computer's local timezone.
 func FormatDisplayTime(utcStr string) string {
 	if utcStr == "" {
 		return ""
@@ -69,7 +90,6 @@ func FormatDisplayTime(utcStr string) string {
 	return t.In(DisplayZone).Format(SQLiteTimeFormat)
 }
 
-// ExtractDomain extracts a normalized hostname from a URL string.
 func ExtractDomain(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -77,7 +97,8 @@ func ExtractDomain(rawURL string) string {
 	}
 	if !strings.Contains(rawURL, "://") {
 		if strings.HasPrefix(rawURL, "about:") || strings.HasPrefix(rawURL, "chrome:") || strings.HasPrefix(rawURL, "edge:") || strings.HasPrefix(rawURL, "file:") {
-			return strings.SplitN(rawURL, ":", 2)[0]
+			scheme, _, _ := strings.Cut(rawURL, ":")
+			return scheme
 		}
 		rawURL = "https://" + rawURL
 	}
@@ -85,15 +106,7 @@ func ExtractDomain(rawURL string) string {
 	if err != nil {
 		return ""
 	}
-	host := strings.ToLower(u.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	return host
-}
-
-var sensitiveQueryParamSubstrings = []string{
-	"token", "secret", "password", "passwd", "pwd", "apikey", "api_key",
-	"auth", "session", "sid", "sig", "signature", "jwt", "oauth", "credential",
-	"reset", "key", "nonce", "state", "code",
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
 func isSensitiveQueryParam(name string) bool {
@@ -101,36 +114,27 @@ func isSensitiveQueryParam(name string) bool {
 	if lower == "" {
 		return false
 	}
+	if _, safe := harmlessQueryParams[lower]; safe {
+		return false
+	}
 	for _, s := range sensitiveQueryParamSubstrings {
-		if lower == s || strings.Contains(lower, s) {
-			// Avoid false positives on harmless video/search/encoding params.
-			if lower == "v" || lower == "q" || lower == "query" || lower == "search" || lower == "lang" || lower == "tab" || lower == "page" || lower == "sort" || lower == "filter" || lower == "keycode" || lower == "zipcode" || lower == "country_code" {
-				return false
-			}
+		if strings.Contains(lower, s) {
 			return true
 		}
 	}
 	return false
 }
 
-// SanitizeURL strips embedded credentials (user:pass@), URL fragments (#...), and redacts
-// sensitive query parameter values (tokens, OAuth codes, passwords, API keys) while preserving
-// normal browsing URLs and domains intact.
 func SanitizeURL(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-	if !strings.Contains(rawURL, "://") {
+	if rawURL == "" || !strings.Contains(rawURL, "://") {
 		return rawURL
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return rawURL
 	}
-	if u.User != nil {
-		u.User = nil
-	}
+	u.User = nil
 	u.Fragment = ""
 	if u.RawQuery != "" {
 		q := u.Query()
@@ -148,7 +152,7 @@ func SanitizeURL(rawURL string) string {
 	return u.String()
 }
 
-// sanitizeCSVCell neutralizes spreadsheet formula injection (CWE-1236) on CSV export.
+// sanitizeCSVCell prefixes spreadsheet formula triggers to prevent CSV injection.
 func sanitizeCSVCell(val string) string {
 	trimmed := strings.TrimLeft(val, " ")
 	if trimmed == "" {
@@ -157,15 +161,34 @@ func sanitizeCSVCell(val string) string {
 	switch trimmed[0] {
 	case '=', '+', '-', '@', '\t', '\r':
 		return "'" + val
+	default:
+		return val
 	}
-	return val
 }
 
 func escapeLikePattern(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	s = strings.ReplaceAll(s, `_`, `\_`)
-	return s
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func resolveAppName(isIdle bool, processName, execPath, windowTitle string) string {
+	if isIdle {
+		return "Idle"
+	}
+	if name := platform.ResolveAppName(processName, execPath, windowTitle); name != "" {
+		return name
+	}
+	return processName
+}
+
+func defaultSelfGUIPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if abs, err := filepath.Abs(exe); err == nil {
+		exe = abs
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(exe), "screenlog-gui.exe"))
 }
 
 type ActivitySession struct {
@@ -258,13 +281,10 @@ type Store struct {
 	selfGUIPath string
 }
 
-// Open initializes the SQLite database in WAL mode with low-memory pragmas and applies schema.
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	// Open plain filesystem path directly (avoids SQLite URI ?/# parameter injection;
-	// all PRAGMAs are applied explicitly below on the single connection).
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -293,15 +313,11 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	guiPath := ""
-	if exe, err := os.Executable(); err == nil {
-		if abs, err2 := filepath.Abs(exe); err2 == nil {
-			exe = abs
-		}
-		guiPath = filepath.Clean(filepath.Join(filepath.Dir(exe), "screenlog-gui.exe"))
+	s := &Store{
+		db:          db,
+		dbPath:      dbPath,
+		selfGUIPath: defaultSelfGUIPath(),
 	}
-
-	s := &Store{db: db, dbPath: dbPath, selfGUIPath: guiPath}
 	if err := s.migrateAppNames(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate app_name: %w", err)
@@ -310,7 +326,6 @@ func Open(dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// SetSelfGUIPath overrides the canonical screenlog-gui.exe path excluded from reports.
 func (s *Store) SetSelfGUIPath(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,7 +334,6 @@ func (s *Store) SetSelfGUIPath(path string) {
 	}
 }
 
-// LoadRateLimit implements auth.RateLimitPersistence using SQLite app_meta.
 func (s *Store) LoadRateLimit() (int, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -337,7 +351,6 @@ func (s *Store) LoadRateLimit() (int, time.Time) {
 	return failures, lockedUntil
 }
 
-// SaveRateLimit implements auth.RateLimitPersistence using SQLite app_meta.
 func (s *Store) SaveRateLimit(failures int, lockedUntil time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -345,22 +358,14 @@ func (s *Store) SaveRateLimit(failures int, lockedUntil time.Time) {
 		return
 	}
 	nowStr := FormatTime(time.Now())
-	untilUnix := int64(0)
+	var untilUnix int64
 	if !lockedUntil.IsZero() {
 		untilUnix = lockedUntil.Unix()
 	}
-	_, _ = s.db.Exec(`
-		INSERT INTO app_meta (key, value, updated_at) VALUES ('auth_failures', ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		strconv.Itoa(failures), nowStr)
-	_, _ = s.db.Exec(`
-		INSERT INTO app_meta (key, value, updated_at) VALUES ('auth_locked_until', ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		strconv.FormatInt(untilUnix, 10), nowStr)
+	_, _ = s.db.Exec(upsertMetaSQL, "auth_failures", strconv.Itoa(failures), nowStr)
+	_, _ = s.db.Exec(upsertMetaSQL, "auth_locked_until", strconv.FormatInt(untilUnix, 10), nowStr)
 }
 
-// migrateAppNames ensures the app_name column and index exist on upgraded databases
-// and backfills human-readable names for existing activity rows once.
 func (s *Store) migrateAppNames() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,14 +376,11 @@ func (s *Store) migrateAppNames() error {
 		return err
 	}
 	for rows.Next() {
-		var cid int
+		var cid, notNull, pk int
 		var name, colType string
-		var notNull, pk int
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil {
-			if strings.EqualFold(name, "app_name") {
-				hasCol = true
-			}
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && strings.EqualFold(name, "app_name") {
+			hasCol = true
 		}
 	}
 	_ = rows.Close()
@@ -409,14 +411,10 @@ func (s *Store) migrateAppNames() error {
 			_ = qRows.Close()
 			return err
 		}
-		name := "Idle"
-		if isIdle == 0 {
-			name = platform.ResolveAppName(proc, exe, title)
-		}
-		if name == "" {
-			name = proc
-		}
-		updates = append(updates, pendingRow{id: id, appName: name})
+		updates = append(updates, pendingRow{
+			id:      id,
+			appName: resolveAppName(isIdle != 0, proc, exe, title),
+		})
 	}
 	_ = qRows.Close()
 
@@ -463,7 +461,6 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// RecoverUnclosedSessions seals sessions left open by an unexpected power loss or crash.
 func (s *Store) RecoverUnclosedSessions() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -475,8 +472,7 @@ func (s *Store) RecoverUnclosedSessions() (int64, error) {
 		        WHEN duration_seconds <= 0 THEN MAX(1, CAST((julianday(end_time) - julianday(start_time)) * 86400 AS INTEGER))
 		        ELSE duration_seconds
 		    END
-		WHERE is_closed = 0
-	`)
+		WHERE is_closed = 0`)
 	if err != nil {
 		return 0, err
 	}
@@ -505,15 +501,12 @@ func (s *Store) StartSession(sess ActivitySession) (int64, error) {
 		sess.Domain = ExtractDomain(sess.URL)
 	}
 	if sess.AppName == "" {
-		if sess.IsIdle {
-			sess.AppName = "Idle"
-		} else {
-			sess.AppName = platform.ResolveAppName(sess.ProcessName, sess.ExecutablePath, sess.WindowTitle)
-		}
+		sess.AppName = resolveAppName(sess.IsIdle, sess.ProcessName, sess.ExecutablePath, sess.WindowTitle)
 	}
 	if sess.EndTime == "" {
 		sess.EndTime = sess.StartTime
 	}
+
 	res, err := s.db.Exec(`
 		INSERT INTO activity_sessions (
 			start_time, end_time, duration_seconds, process_name, app_name, executable_path,
@@ -533,9 +526,7 @@ func (s *Store) UpdateSession(id int64, endTime string, durationSeconds int64, i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if durationSeconds < 0 {
-		durationSeconds = 0
-	}
+	durationSeconds = max(durationSeconds, 0)
 	_, err := s.db.Exec(`
 		UPDATE activity_sessions
 		SET end_time = ?, duration_seconds = ?, is_closed = ?
@@ -564,6 +555,7 @@ func (s *Store) InsertBrowserEvent(ev BrowserEvent) (int64, error) {
 	if ev.Source == "" {
 		ev.Source = "uia_native"
 	}
+
 	res, err := s.db.Exec(`
 		INSERT INTO browser_events (
 			timestamp, browser, event_type, url, domain, page_title, is_incognito, source
@@ -593,11 +585,7 @@ func (s *Store) LogTamperEvent(eventType, severity, details string) error {
 func (s *Store) SetMeta(key, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`
-		INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		key, value, FormatTime(time.Now()),
-	)
+	_, err := s.db.Exec(upsertMetaSQL, key, value, FormatTime(time.Now()))
 	return err
 }
 
@@ -612,7 +600,6 @@ func (s *Store) GetMeta(key string) (string, error) {
 	return val, err
 }
 
-// PurgeOldRecords deletes records older than retentionDays (default 30) and runs VACUUM only when free space warrants it.
 func (s *Store) PurgeOldRecords(ctx context.Context, retentionDays int) (PurgeResult, error) {
 	if retentionDays <= 0 {
 		retentionDays = 30
@@ -652,11 +639,7 @@ func (s *Store) PurgeOldRecords(ctx context.Context, retentionDays int) (PurgeRe
 		return res, err
 	}
 
-	_, _ = s.db.ExecContext(ctx, `
-		INSERT INTO app_meta (key, value, updated_at) VALUES ('last_purge_at', ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		res.RanAt, res.RanAt,
-	)
+	_, _ = s.db.ExecContext(ctx, upsertMetaSQL, "last_purge_at", res.RanAt, res.RanAt)
 
 	var pageCount, freelistCount, pageSize int64
 	_ = s.db.QueryRowContext(ctx, `PRAGMA page_count;`).Scan(&pageCount)
@@ -672,11 +655,7 @@ func (s *Store) PurgeOldRecords(ctx context.Context, retentionDays int) (PurgeRe
 	if freelistCount > 0 && (freeRatio >= 0.20 || freeBytes >= 5*1024*1024) {
 		if _, err := s.db.ExecContext(ctx, `VACUUM;`); err == nil {
 			res.Vacuumed = true
-			_, _ = s.db.ExecContext(ctx, `
-				INSERT INTO app_meta (key, value, updated_at) VALUES ('last_vacuum_at', ?, ?)
-				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-				res.RanAt, res.RanAt,
-			)
+			_, _ = s.db.ExecContext(ctx, upsertMetaSQL, "last_vacuum_at", res.RanAt, res.RanAt)
 		}
 	}
 	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
@@ -689,9 +668,8 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 	}
 
 	now := time.Now()
-	cutoff := now.UTC().AddDate(0, 0, -days)
 	nowLocal := now.In(DisplayZone)
-	cutoffLocal := cutoff.In(DisplayZone)
+	cutoffLocal := now.UTC().AddDate(0, 0, -days).In(DisplayZone)
 
 	todayLocal := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, DisplayZone)
 	firstDayLocal := time.Date(cutoffLocal.Year(), cutoffLocal.Month(), cutoffLocal.Day(), 0, 0, 0, 0, DisplayZone)
@@ -707,16 +685,14 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		dayStartStr := FormatTime(cur.UTC())
 		dayEndStr := FormatTime(cur.AddDate(0, 0, 1).UTC())
 
-		var d DailySummary
-		d.Date = cur.Format("2006-01-02")
+		d := DailySummary{Date: cur.Format("2006-01-02")}
 		err := s.db.QueryRow(`
 			SELECT
 				COALESCE(SUM(CASE WHEN is_idle = 0 THEN duration_seconds ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN is_idle = 1 THEN duration_seconds ELSE 0 END), 0),
 				COUNT(*)
 			FROM activity_sessions
-			WHERE start_time >= ? AND start_time < ?
-			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))`,
+			WHERE start_time >= ? AND start_time < ? AND `+excludeSelfGUISQL,
 			dayStartStr, dayEndStr, s.selfGUIPath,
 		).Scan(&d.ActiveSeconds, &d.IdleSeconds, &d.SessionCount)
 		if err != nil {
@@ -729,19 +705,22 @@ func (s *Store) GetDailySummaries(days int) ([]DailySummary, error) {
 		_ = s.db.QueryRow(`
 			SELECT COALESCE(NULLIF(app_name, ''), process_name) AS top_app
 			FROM activity_sessions
-			WHERE start_time >= ? AND start_time < ? AND is_idle = 0
-			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
+			WHERE start_time >= ? AND start_time < ? AND is_idle = 0 AND `+excludeSelfGUISQL+`
 			GROUP BY top_app
 			ORDER BY SUM(duration_seconds) DESC
-			LIMIT 1`, dayStartStr, dayEndStr, s.selfGUIPath).Scan(&d.TopProcess)
+			LIMIT 1`,
+			dayStartStr, dayEndStr, s.selfGUIPath,
+		).Scan(&d.TopProcess)
 
-		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM browser_events WHERE timestamp >= ? AND timestamp < ?`,
-			dayStartStr, dayEndStr).Scan(&d.BrowserEvents)
+		_ = s.db.QueryRow(
+			`SELECT COUNT(*) FROM browser_events WHERE timestamp >= ? AND timestamp < ?`,
+			dayStartStr, dayEndStr,
+		).Scan(&d.BrowserEvents)
 
-		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM tamper_events WHERE timestamp >= ? AND timestamp < ?`,
-			dayStartStr, dayEndStr).Scan(&d.TamperEventCnt)
+		_ = s.db.QueryRow(
+			`SELECT COUNT(*) FROM tamper_events WHERE timestamp >= ? AND timestamp < ?`,
+			dayStartStr, dayEndStr,
+		).Scan(&d.TamperEventCnt)
 
 		out = append(out, d)
 	}
@@ -754,6 +733,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 	} else if limit > 500 {
 		limit = 500
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -771,7 +751,7 @@ func (s *Store) GetAppUsageTotals(from, to time.Time, limit int) ([]AppUsageSumm
 				COALESCE(NULLIF(end_time, ''), start_time) AS eff_end
 			FROM activity_sessions
 			WHERE is_idle = 0
-			  AND NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
+			  AND `+excludeSelfGUISQL+`
 			  AND start_time >= ? AND start_time <= ?
 		),
 		ranked AS (
@@ -868,9 +848,7 @@ func (s *Store) GetBrowserHistory(from, to time.Time, search, browser string, li
 	} else if limit > 1000 {
 		limit = 1000
 	}
-	if offset < 0 {
-		offset = 0
-	}
+	offset = max(offset, 0)
 	return s.queryBrowserHistory(from, to, search, browser, limit, offset)
 }
 
@@ -947,7 +925,7 @@ func (s *Store) queryActivitySessions(from, to time.Time, limit int) ([]Activity
 		SELECT id, start_time, end_time, duration_seconds, process_name, app_name, executable_path,
 		       window_title, url, domain, is_idle, is_incognito, tracking_source, monitor_id, is_closed
 		FROM activity_sessions
-		WHERE NOT (LOWER(process_name) = 'screenlog-gui.exe' AND (executable_path = '' OR LOWER(executable_path) = LOWER(?)))
+		WHERE ` + excludeSelfGUISQL + `
 		  AND start_time >= ? AND start_time <= ?
 		ORDER BY start_time DESC, id DESC`
 	args := []any{s.selfGUIPath, FormatTime(from), FormatTime(to)}
@@ -976,11 +954,7 @@ func (s *Store) queryActivitySessions(from, to time.Time, limit int) ([]Activity
 		a.IsIncognito = inc != 0
 		a.IsClosed = closed != 0
 		if a.AppName == "" {
-			if a.IsIdle {
-				a.AppName = "Idle"
-			} else {
-				a.AppName = platform.ResolveAppName(a.ProcessName, a.ExecutablePath, a.WindowTitle)
-			}
+			a.AppName = resolveAppName(a.IsIdle, a.ProcessName, a.ExecutablePath, a.WindowTitle)
 		}
 		out = append(out, a)
 	}

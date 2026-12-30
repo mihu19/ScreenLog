@@ -47,7 +47,7 @@ func TestShutdownMAC(t *testing.T) {
 
 func TestRateLimiter(t *testing.T) {
 	rl := NewRateLimiter()
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		rl.RecordFailure()
 		if err := rl.Check(); err != nil {
 			t.Fatalf("should not lock before 5 failures, failed at %d: %v", i+1, err)

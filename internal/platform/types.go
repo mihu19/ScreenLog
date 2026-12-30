@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-// WindowSnapshot represents the currently active foreground window.
 type WindowSnapshot struct {
 	Timestamp      time.Time `json:"timestamp"`
 	WindowHandle   uintptr   `json:"window_handle"`
@@ -19,10 +18,9 @@ type WindowSnapshot struct {
 	IsBrowser      bool      `json:"is_browser"`
 	BrowserFamily  string    `json:"browser_family"`
 	IsIncognito    bool      `json:"is_incognito"`
-	Source         string    `json:"source"` // win_hook or win_poll
+	Source         string    `json:"source"`
 }
 
-// PowerEventType identifies OS power and session transitions.
 type PowerEventType string
 
 const (
@@ -37,14 +35,12 @@ const (
 	PowerSessionLogoff PowerEventType = "SESSION_LOGOFF"
 )
 
-// PowerEvent represents a power, lid, or lock-screen transition.
 type PowerEvent struct {
 	Timestamp time.Time      `json:"timestamp"`
 	Type      PowerEventType `json:"type"`
 	Details   string         `json:"details"`
 }
 
-// BrowserTabInfo holds the active tab URL and page title extracted natively via OS UI Automation.
 type BrowserTabInfo struct {
 	URL         string
 	PageTitle   string
@@ -52,22 +48,45 @@ type BrowserTabInfo struct {
 	IsIncognito bool
 }
 
-// ActivityMonitor is the OS-abstracted interface for active window, idle, and power monitoring.
-// macOS (CoreGraphics/NSWorkspace) or Linux (X11/Wayland/DBus) implementations can implement this interface.
 type ActivityMonitor interface {
 	Start(ctx context.Context, onWindow func(WindowSnapshot), onPower func(PowerEvent)) error
 	CurrentWindow() (WindowSnapshot, error)
 	IdleDuration() (time.Duration, error)
 }
 
-// BrowserTabExtractor extracts active browser tab URL and title directly from the OS accessibility tree
-// (Windows UI Automation COM API) with zero browser extensions required.
 type BrowserTabExtractor interface {
 	Extract(hwnd uintptr, processName, windowTitle string) (BrowserTabInfo, error)
 	Close()
 }
 
-// DetectBrowserFamily maps executable names to normalized browser identifiers.
+var incognitoMarkers = []string{
+	"(incognito)",
+	"- incognito",
+	"[inprivate]",
+	"inprivate",
+	"(private browsing)",
+	"— private browsing",
+	"- private browsing",
+	"(private)",
+}
+
+var browserTitleSuffixes = []string{
+	" - Google Chrome",
+	" - Microsoft\u200b Edge",
+	" - Microsoft Edge",
+	" - Brave",
+	" - Opera",
+	" - Vivaldi",
+	" - Arc",
+	" — Mozilla Firefox",
+	" - Mozilla Firefox",
+	" — Firefox Private Browsing",
+	" (Incognito)",
+	" [InPrivate]",
+	" (Private Browsing)",
+	" - InPrivate",
+}
+
 func DetectBrowserFamily(processName string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(processName)) {
 	case "chrome.exe", "google-chrome", "chromium", "chromium.exe":
@@ -80,31 +99,18 @@ func DetectBrowserFamily(processName string) (string, bool) {
 		return "opera", true
 	case "vivaldi.exe", "vivaldi":
 		return "vivaldi", true
-	case "firefox.exe", "firefox":
+	case "firefox.exe", "firefox", "waterfox.exe", "librewolf.exe", "zen.exe":
 		return "firefox", true
 	case "arc.exe":
 		return "arc", true
-	case "waterfox.exe", "librewolf.exe", "zen.exe":
-		return "firefox", true
 	default:
 		return "", false
 	}
 }
 
-// DetectIncognitoFromTitle detects private/incognito windows from their OS window title bar.
 func DetectIncognitoFromTitle(windowTitle string) bool {
 	lower := strings.ToLower(windowTitle)
-	markers := []string{
-		"(incognito)",
-		"- incognito",
-		"[inprivate]",
-		"inprivate",
-		"(private browsing)",
-		"— private browsing",
-		"- private browsing",
-		"(private)",
-	}
-	for _, m := range markers {
+	for _, m := range incognitoMarkers {
 		if strings.Contains(lower, m) {
 			return true
 		}
@@ -112,26 +118,9 @@ func DetectIncognitoFromTitle(windowTitle string) bool {
 	return false
 }
 
-// CleanBrowserTitle strips standard browser suffixes from a window title to recover the page title.
 func CleanBrowserTitle(windowTitle string) string {
-	suffixes := []string{
-		" - Google Chrome",
-		" - Microsoft\u200b Edge",
-		" - Microsoft Edge",
-		" - Brave",
-		" - Opera",
-		" - Vivaldi",
-		" - Arc",
-		" — Mozilla Firefox",
-		" - Mozilla Firefox",
-		" — Firefox Private Browsing",
-		" (Incognito)",
-		" [InPrivate]",
-		" (Private Browsing)",
-		" - InPrivate",
-	}
 	cleaned := strings.TrimSpace(windowTitle)
-	for _, s := range suffixes {
+	for _, s := range browserTitleSuffixes {
 		cleaned = strings.TrimSuffix(cleaned, s)
 	}
 	return strings.TrimSpace(cleaned)

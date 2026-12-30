@@ -2,15 +2,9 @@
 <#
 .SYNOPSIS
     One-line remote installer for ScreenLog (no Git or Go required).
-.DESCRIPTION
-    Downloads the latest prebuilt ScreenLog-Portable.zip from GitHub Releases into an ACL-hardened
-    staging folder, strictly verifies its SHA-256 checksum, extracts allowlisted files safely,
-    and runs install.ps1.
 .EXAMPLE
-    # Hardened Windows Service Mode (run in Administrator PowerShell):
     irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1 | iex
 .EXAMPLE
-    # Portable User Mode (no Administrator privileges required):
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-install.ps1))) -PortableUserMode
 #>
 [CmdletBinding()]
@@ -37,8 +31,7 @@ function Test-IsAdmin {
 
 function New-AdminLockedTempDir {
     param([string]$Prefix)
-    $base = Join-Path $env:SystemRoot "Temp"
-    $path = Join-Path $base ($Prefix + [Guid]::NewGuid().ToString("N"))
+    $path = Join-Path (Join-Path $env:SystemRoot "Temp") ($Prefix + [Guid]::NewGuid().ToString("N"))
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $sec.SetAccessRuleProtection($true, $false)
     $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
@@ -52,6 +45,22 @@ function New-AdminLockedTempDir {
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, $full, $inh, $prop, $allow)))
     [void][System.IO.Directory]::CreateDirectory($path, $sec)
     return $path
+}
+
+function Assert-ZipChecksum {
+    param([string]$ZipPath, [string]$ChecksumUrl, [string]$TempDir)
+    $checksumPath = Join-Path $TempDir "checksums.txt"
+    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $checksumPath -UseBasicParsing
+    $expectedLine = Get-Content -LiteralPath $checksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
+    if (-not $expectedLine) {
+        throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Aborting install."
+    }
+    $expectedHash = ($expectedLine -split "\s+")[0].Trim().ToLowerInvariant()
+    $actualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 checksum mismatch! Expected $expectedHash, got $actualHash."
+    }
+    Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
 }
 
 function Expand-ScreenLogZipSafe {
@@ -81,7 +90,8 @@ function Expand-ScreenLogZipSafe {
             }
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
         }
-    } finally {
+    }
+    finally {
         $archive.Dispose()
     }
 }
@@ -119,7 +129,6 @@ if ($PortableUserMode) {
     $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ScreenLog-Setup-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 } else {
-    # Stage exclusively inside an admin-locked SystemRoot\Temp folder to eliminate user-%TEMP% TOCTOU LPE.
     $TempDir = New-AdminLockedTempDir -Prefix "ScreenLog-Setup-"
 }
 
@@ -133,29 +142,17 @@ try {
     }
 
     if (-not $SkipChecksum) {
-        $ChecksumPath = Join-Path $TempDir "checksums.txt"
-        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
-        $ExpectedLine = Get-Content -LiteralPath $ChecksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
-        if (-not $ExpectedLine) {
-            throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Aborting install."
-        }
-        $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLowerInvariant()
-        $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ActualHash -ne $ExpectedHash) {
-            throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
-        }
-        Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
+        Assert-ZipChecksum -ZipPath $ZipPath -ChecksumUrl $ChecksumUrl -TempDir $TempDir
     }
 
     if ($PortableUserMode) {
         $ExtractDir = $PortableDir
         Write-Host "[2/3] Extracting Portable bundle to $ExtractDir..." -ForegroundColor Cyan
-        New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
     } else {
         $ExtractDir = Join-Path $TempDir "bundle"
         Write-Host "[2/3] Extracting verified installer bundle..." -ForegroundColor Cyan
-        New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
     }
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
 
     Expand-ScreenLogZipSafe -ZipPath $ZipPath -DestDir $ExtractDir
     Get-ChildItem -LiteralPath $ExtractDir -File | Unblock-File -ErrorAction SilentlyContinue

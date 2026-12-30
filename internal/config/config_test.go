@@ -8,14 +8,12 @@ import (
 )
 
 func TestValidateLoopbackBindAddr(t *testing.T) {
-	valid := []string{"127.0.0.1:47821", "localhost:8080", "[::1]:47821"}
-	for _, a := range valid {
+	for _, a := range []string{"127.0.0.1:47821", "localhost:8080", "[::1]:47821"} {
 		if err := ValidateLoopbackBindAddr(a); err != nil {
 			t.Errorf("expected %q to be valid, got %v", a, err)
 		}
 	}
-	invalid := []string{"0.0.0.0:47821", "192.168.1.10:47821", "evil.com:47821", "127.0.0.1:0", "127.0.0.1:99999", "notanaddr"}
-	for _, a := range invalid {
+	for _, a := range []string{"0.0.0.0:47821", "192.168.1.10:47821", "evil.com:47821", "127.0.0.1:0", "127.0.0.1:99999", "notanaddr"} {
 		if err := ValidateLoopbackBindAddr(a); err == nil {
 			t.Errorf("expected %q to be rejected", a)
 		}
@@ -32,11 +30,7 @@ func TestAgentConfigNeverExposesShutdownSigningKey(t *testing.T) {
 	if err := WriteAgentConfig(dir, cfg); err != nil {
 		t.Fatalf("WriteAgentConfig: %v", err)
 	}
-	raw, err := os.ReadFile(AgentConfigPath(dir))
-	if err != nil {
-		t.Fatalf("ReadFile agent.json: %v", err)
-	}
-	s := string(raw)
+	s := mustReadString(t, AgentConfigPath(dir))
 	if strings.Contains(s, cfg.ShutdownSigningKey) || strings.Contains(s, cfg.MasterPasswordHash) {
 		t.Fatalf("agent.json leaked sensitive secrets: %s", s)
 	}
@@ -44,13 +38,12 @@ func TestAgentConfigNeverExposesShutdownSigningKey(t *testing.T) {
 		t.Fatalf("expected EffectiveShutdownKey to return ShutdownSigningKey")
 	}
 
-	// Ensure Manager.Get reloads when config.json changes on disk.
 	mgr, err := SaveNew(cfg)
 	if err != nil {
 		t.Fatalf("SaveNew: %v", err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	updated := strings.ReplaceAll(stringMustRead(t, ConfigPath(dir)), "agent-secret-only", "rotated-secret-value")
+	updated := strings.ReplaceAll(mustReadString(t, ConfigPath(dir)), "agent-secret-only", "rotated-secret-value")
 	if err := os.WriteFile(ConfigPath(dir), []byte(updated), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -59,7 +52,7 @@ func TestAgentConfigNeverExposesShutdownSigningKey(t *testing.T) {
 	}
 }
 
-func stringMustRead(t *testing.T, p string) string {
+func mustReadString(t *testing.T, p string) string {
 	t.Helper()
 	b, err := os.ReadFile(p)
 	if err != nil {

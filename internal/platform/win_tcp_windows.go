@@ -19,7 +19,7 @@ var (
 const (
 	afInet                   = 2
 	afInet6                  = 23
-	tcpTableOwnerPIDAll      = 5 // TCP_TABLE_OWNER_PID_ALL
+	tcpTableOwnerPIDAll      = 5
 	errInsufficientBufferWin = 122
 )
 
@@ -47,8 +47,6 @@ func ntohsPort(p uint32) uint16 {
 	return uint16((p&0xFF)<<8 | ((p >> 8) & 0xFF))
 }
 
-// LoopbackPeerExecutable resolves the owning PID and executable image path of a local
-// client process connected to our loopback TCP server (remoteAddr -> localAddr).
 func LoopbackPeerExecutable(remoteAddr, localAddr string) (uint32, string, bool) {
 	rHost, rPortStr, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -81,8 +79,7 @@ func LoopbackPeerExecutable(remoteAddr, localAddr string) (uint32, string, bool)
 		return pid, getProcessImagePath(pid), true
 	}
 
-	r16, l16 := rIP.To16(), lIP.To16()
-	if r16 != nil && l16 != nil {
+	if r16, l16 := rIP.To16(), lIP.To16(); r16 != nil && l16 != nil {
 		pid, ok := findLoopbackPIDv6(r16, uint16(rPort), l16, uint16(lPort))
 		if !ok {
 			return 0, "", false
@@ -98,9 +95,8 @@ func getExtendedTCPTableBuf(family uint32) ([]byte, bool) {
 	if r != errInsufficientBufferWin || size < 4 {
 		return nil, false
 	}
-	// Allocate slight headroom for concurrent socket additions.
 	size += 4096
-	for attempt := 0; attempt < 3; attempt++ {
+	for range 3 {
 		buf := make([]byte, size)
 		r, _, _ = procGetExtendedTcpTable.Call(
 			uintptr(unsafe.Pointer(&buf[0])),
@@ -126,19 +122,14 @@ func findLoopbackPIDv4(clientIP net.IP, clientPort uint16, serverIP net.IP, serv
 	if !ok || len(buf) < 4 {
 		return 0, false
 	}
-	numEntries := int(binary.LittleEndian.Uint32(buf[:4]))
 	rowSize := int(unsafe.Sizeof(mibTCPRowOwnerPID{}))
-	maxEntries := (len(buf) - 4) / rowSize
-	if numEntries > maxEntries {
-		numEntries = maxEntries
-	}
+	numEntries := min(int(binary.LittleEndian.Uint32(buf[:4])), (len(buf)-4)/rowSize)
 
 	wantClientIP := binary.LittleEndian.Uint32(clientIP)
 	wantServerIP := binary.LittleEndian.Uint32(serverIP)
 
-	for i := 0; i < numEntries; i++ {
-		off := 4 + i*rowSize
-		row := (*mibTCPRowOwnerPID)(unsafe.Pointer(&buf[off]))
+	for i := range numEntries {
+		row := (*mibTCPRowOwnerPID)(unsafe.Pointer(&buf[4+i*rowSize]))
 		if row.LocalAddr == wantClientIP &&
 			ntohsPort(row.LocalPort) == clientPort &&
 			row.RemoteAddr == wantServerIP &&
@@ -154,20 +145,15 @@ func findLoopbackPIDv6(clientIP net.IP, clientPort uint16, serverIP net.IP, serv
 	if !ok || len(buf) < 4 {
 		return 0, false
 	}
-	numEntries := int(binary.LittleEndian.Uint32(buf[:4]))
 	rowSize := int(unsafe.Sizeof(mibTCP6RowOwnerPID{}))
-	maxEntries := (len(buf) - 4) / rowSize
-	if numEntries > maxEntries {
-		numEntries = maxEntries
-	}
+	numEntries := min(int(binary.LittleEndian.Uint32(buf[:4])), (len(buf)-4)/rowSize)
 
 	var wantClient, wantServer [16]byte
 	copy(wantClient[:], clientIP)
 	copy(wantServer[:], serverIP)
 
-	for i := 0; i < numEntries; i++ {
-		off := 4 + i*rowSize
-		row := (*mibTCP6RowOwnerPID)(unsafe.Pointer(&buf[off]))
+	for i := range numEntries {
+		row := (*mibTCP6RowOwnerPID)(unsafe.Pointer(&buf[4+i*rowSize]))
 		if row.LocalAddr == wantClient &&
 			ntohsPort(row.LocalPort) == clientPort &&
 			row.RemoteAddr == wantServer &&

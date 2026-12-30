@@ -16,12 +16,21 @@ import (
 
 const (
 	createNoWindow        = 0x08000000
-	detachedProcess       = 0x00000008
 	createNewProcessGroup = 0x00000200
 	createSuspended       = 0x00000004
 )
 
-// systemToolPath resolves a Windows system executable under System32 (never relying on PATH).
+var (
+	userenv                     = windows.NewLazySystemDLL("userenv.dll")
+	procWTSGetActiveConsoleSess = kernel32.NewProc("WTSGetActiveConsoleSessionId")
+	procWTSQueryUserToken       = wtsapi32.NewProc("WTSQueryUserToken")
+	procCreateEnvironmentBlock  = userenv.NewProc("CreateEnvironmentBlock")
+	procDestroyEnvironmentBlock = userenv.NewProc("DestroyEnvironmentBlock")
+	procGetConsoleWindow        = kernel32.NewProc("GetConsoleWindow")
+	procFreeConsole             = kernel32.NewProc("FreeConsole")
+	procShowWindowProc          = user32.NewProc("ShowWindow")
+)
+
 func systemToolPath(name string) string {
 	if sysDir, err := windows.GetSystemDirectory(); err == nil && sysDir != "" {
 		return filepath.Join(sysDir, name)
@@ -33,7 +42,6 @@ func systemToolPath(name string) string {
 	return filepath.Join(sysRoot, "System32", name)
 }
 
-// IsReparsePoint returns true if path exists and has FILE_ATTRIBUTE_REPARSE_POINT (symlink/junction).
 func IsReparsePoint(path string) bool {
 	if path == "" {
 		return false
@@ -43,64 +51,51 @@ func IsReparsePoint(path string) bool {
 		return false
 	}
 	attrs, err := windows.GetFileAttributes(p)
-	if err != nil {
-		return false
-	}
-	return (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0
+	return err == nil && (attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
-// HasReparsePoint checks whether path itself or any existing ancestor component is a symlink/junction.
 func HasReparsePoint(path string) bool {
 	if path == "" {
 		return false
 	}
-	abs, err := filepath.Abs(path)
+	cur, err := filepath.Abs(path)
 	if err != nil {
-		abs = filepath.Clean(path)
+		cur = filepath.Clean(path)
 	}
-	cur := abs
 	for {
 		if IsReparsePoint(cur) {
 			return true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur || len(parent) <= 3 {
-			break
+			return false
 		}
 		cur = parent
 	}
-	return false
 }
 
-// CurrentUserSID returns the current process token user SID formatted for icacls (e.g. "*S-1-5-21-...").
 func CurrentUserSID() string {
-	tok := windows.GetCurrentProcessToken()
-	tu, err := tok.GetTokenUser()
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || tu == nil || tu.User.Sid == nil {
 		return ""
 	}
 	return "*" + tu.User.Sid.String()
 }
 
-// IsProcessAlive checks whether a Windows PID is currently active.
 func IsProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
-		// Fall back to query-only if SYNCHRONIZE is denied by DACL.
 		h, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 		if err != nil {
 			return false
 		}
 		defer windows.CloseHandle(h)
 		var code uint32
-		if err := windows.GetExitCodeProcess(h, &code); err != nil {
-			return false
-		}
 		const stillActive = 259
-		return code == stillActive
+		return windows.GetExitCodeProcess(h, &code) == nil && code == stillActive
 	}
 	defer windows.CloseHandle(h)
 
@@ -108,8 +103,6 @@ func IsProcessAlive(pid int) bool {
 	return err == nil && ev == uint32(windows.WAIT_TIMEOUT)
 }
 
-// ManagedProcess wraps a child process handle held by a supervisor so liveness checks and
-// termination are immune to PID reuse races.
 type ManagedProcess struct {
 	PID    int
 	handle windows.Handle
@@ -138,7 +131,6 @@ func (p *ManagedProcess) Close() {
 	p.handle = 0
 }
 
-// SpawnHiddenDetached launches an executable in the background with no console window.
 func SpawnHiddenDetached(exe string, args ...string) (int, error) {
 	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -153,42 +145,24 @@ func SpawnHiddenDetached(exe string, args ...string) (int, error) {
 	return pid, nil
 }
 
-// IsElevated reports whether the current process has Administrator / SYSTEM privileges.
-func IsElevated() bool {
+func isTokenMemberOfSID(subAuthCount uint8, subAuth0, subAuth1 uint32) bool {
 	var sid *windows.SID
-	err := windows.AllocateAndInitializeSid(
+	if err := windows.AllocateAndInitializeSid(
 		&windows.SECURITY_NT_AUTHORITY,
-		2,
-		windows.SECURITY_BUILTIN_DOMAIN_RID,
-		windows.DOMAIN_ALIAS_RID_ADMINS,
-		0, 0, 0, 0, 0, 0,
+		subAuthCount,
+		subAuth0, subAuth1, 0, 0, 0, 0, 0, 0,
 		&sid,
-	)
-	if err != nil {
+	); err != nil {
 		return false
 	}
 	defer windows.FreeSid(sid)
+	member, err := windows.Token(0).IsMember(sid)
+	return err == nil && member
+}
 
-	token := windows.Token(0)
-	member, err := token.IsMember(sid)
-	if err == nil && member {
-		return true
-	}
-	// Also check if running as LocalSystem (SYSTEM).
-	var sysSID *windows.SID
-	err = windows.AllocateAndInitializeSid(
-		&windows.SECURITY_NT_AUTHORITY,
-		1,
-		windows.SECURITY_LOCAL_SYSTEM_RID,
-		0, 0, 0, 0, 0, 0, 0,
-		&sysSID,
-	)
-	if err != nil {
-		return false
-	}
-	defer windows.FreeSid(sysSID)
-	sysMember, err := token.IsMember(sysSID)
-	return err == nil && sysMember
+func IsElevated() bool {
+	return isTokenMemberOfSID(2, windows.SECURITY_BUILTIN_DOMAIN_RID, windows.DOMAIN_ALIAS_RID_ADMINS) ||
+		isTokenMemberOfSID(1, windows.SECURITY_LOCAL_SYSTEM_RID, 0)
 }
 
 func runSystemIcacls(args ...string) error {
@@ -211,11 +185,11 @@ func runSystemTakeown(path string) error {
 	return nil
 }
 
-// takeOwnershipTree reclaims BUILTIN\Administrators ownership on dir and all non-reparse children
-// using takeown.exe (which enables SeTakeOwnershipPrivilege, working even on empty-DACL files).
+// takeOwnershipTree reclaims Administrators ownership via takeown.exe, which enables
+// SeTakeOwnershipPrivilege so recovery works even on files with empty DACLs.
 func takeOwnershipTree(dir string) error {
 	var targets []string
-	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+	if err := filepath.WalkDir(dir, func(p string, _ os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -235,8 +209,8 @@ func takeOwnershipTree(dir string) error {
 	return nil
 }
 
-// resetChildACLs re-enables clean NTFS inheritance from the locked parent dir onto all existing
-// child files/folders (never using /inheritance:r + (OI)(CI) + /T on files, which strips file ACEs).
+// resetChildACLs re-enables NTFS inheritance from the locked parent directory onto
+// existing children without running /inheritance:r + (OI)(CI) + /T on files.
 func resetChildACLs(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
@@ -245,8 +219,6 @@ func resetChildACLs(dir string) error {
 	return runSystemIcacls(filepath.Join(dir, "*"), "/L", "/reset", "/T", "/C")
 }
 
-// VerifyAdminOnlyInstallDir validates that exePath is not a reparse point, resides under
-// Program Files, and hardens its parent directory ownership & ACLs to SYSTEM/Administrators(F), Users(RX).
 func VerifyAdminOnlyInstallDir(exePath string) error {
 	abs, err := filepath.Abs(exePath)
 	if err != nil {
@@ -260,24 +232,21 @@ func VerifyAdminOnlyInstallDir(exePath string) error {
 		return fmt.Errorf("elevation required to verify install directory %s", dir)
 	}
 
-	// Verify the binary is located inside Program Files (or Program Files (x86)).
 	allowed := false
+	cleanAbs := strings.ToLower(filepath.Clean(abs))
 	for _, envName := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-		root := os.Getenv(envName)
-		if root == "" {
-			continue
-		}
-		cleanRoot := strings.ToLower(filepath.Clean(root)) + string(os.PathSeparator)
-		if strings.HasPrefix(strings.ToLower(filepath.Clean(abs)), cleanRoot) {
-			allowed = true
-			break
+		if root := os.Getenv(envName); root != "" {
+			cleanRoot := strings.ToLower(filepath.Clean(root)) + string(os.PathSeparator)
+			if strings.HasPrefix(cleanAbs, cleanRoot) {
+				allowed = true
+				break
+			}
 		}
 	}
 	if !allowed {
 		return fmt.Errorf("service binary must be installed under Program Files (got %s)", abs)
 	}
 
-	// Reclaim ownership (SeTakeOwnershipPrivilege), lock parent directory ACL (NO /T), then reset child inheritance.
 	if err := takeOwnershipTree(dir); err != nil {
 		return err
 	}
@@ -292,8 +261,6 @@ func VerifyAdminOnlyInstallDir(exePath string) error {
 	return resetChildACLs(dir)
 }
 
-// LockDataDirACLs restricts a directory (and existing contents) to SYSTEM and Administrators only
-// using locale-independent SIDs, /L (no symlink traversal), and explicit ownership transfer.
 func LockDataDirACLs(dir string) error {
 	if HasReparsePoint(dir) {
 		return fmt.Errorf("refusing to harden reparse-point data directory: %s", dir)
@@ -320,11 +287,7 @@ func LockDataDirACLs(dir string) error {
 	return resetChildACLs(dir)
 }
 
-// HardenCurrentProcessDACL modifies the current process DACL to deny PROCESS_TERMINATE
-// to non-admin users when running with sufficient rights.
 func HardenCurrentProcessDACL() error {
-	// SDDL: D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)
-	// SYSTEM: Generic All, Builtin Admins: Generic All, Authenticated Users: PROCESS_QUERY_LIMITED_INFORMATION only.
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)")
 	if err != nil {
 		return err
@@ -333,17 +296,14 @@ func HardenCurrentProcessDACL() error {
 	if err != nil {
 		return err
 	}
-	hProc := windows.CurrentProcess()
 	return windows.SetSecurityInfo(
-		hProc,
+		windows.CurrentProcess(),
 		windows.SE_KERNEL_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 		nil, nil, dacl, nil,
 	)
 }
 
-// hardenKernelObjectAsAdmin sets Owner=BUILTIN\Administrators and a protected DACL on a
-// process or thread handle created by LocalSystem, removing the interactive user's implicit WRITE_DAC.
 func hardenKernelObjectAsAdmin(h windows.Handle) error {
 	sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1000;;;AU)")
 	if err != nil {
@@ -365,22 +325,9 @@ func hardenKernelObjectAsAdmin(h windows.Handle) error {
 	)
 }
 
-var (
-	advapi32                    = windows.NewLazySystemDLL("advapi32.dll")
-	userenv                     = windows.NewLazySystemDLL("userenv.dll")
-	procWTSGetActiveConsoleSess = kernel32.NewProc("WTSGetActiveConsoleSessionId")
-	procWTSQueryUserToken       = wtsapi32.NewProc("WTSQueryUserToken")
-	procCreateEnvironmentBlock  = userenv.NewProc("CreateEnvironmentBlock")
-	procDestroyEnvironmentBlock = userenv.NewProc("DestroyEnvironmentBlock")
-	procGetConsoleWindow        = kernel32.NewProc("GetConsoleWindow")
-	procFreeConsole             = kernel32.NewProc("FreeConsole")
-	procShowWindowProc          = user32.NewProc("ShowWindow")
-)
-
-// HideOwnConsoleWindow hides and detaches any console window attached to a background worker process.
 func HideOwnConsoleWindow() {
 	if hwnd, _, _ := procGetConsoleWindow.Call(); hwnd != 0 {
-		procShowWindowProc.Call(hwnd, 0) // SW_HIDE
+		procShowWindowProc.Call(hwnd, 0)
 	}
 	procFreeConsole.Call()
 }
@@ -394,9 +341,6 @@ func buildEscapedCommandLine(exe string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-// LaunchInActiveUserSession launches exe+args inside the active interactive Windows user session
-// when called from a Session 0 LocalSystem service (using WTSQueryUserToken + CreateProcessAsUser),
-// hardening the child process & primary thread ownership/DACLs before resuming execution.
 func LaunchInActiveUserSession(exe string, args ...string) (*ManagedProcess, error) {
 	sessID, _, _ := procWTSGetActiveConsoleSess.Call()
 	if uint32(sessID) == 0xFFFFFFFF {
@@ -424,19 +368,18 @@ func LaunchInActiveUserSession(exe string, args ...string) (*ManagedProcess, err
 	}
 	defer primaryToken.Close()
 
-	var envBlock uintptr
+	var envBlock *uint16
 	envOK, _, envErr := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(primaryToken), 0)
-	if envOK == 0 || envBlock == 0 {
+	if envOK == 0 || envBlock == nil {
 		return nil, fmt.Errorf("CreateEnvironmentBlock: %w", envErr)
 	}
-	defer procDestroyEnvironmentBlock.Call(envBlock)
+	defer procDestroyEnvironmentBlock.Call(uintptr(unsafe.Pointer(envBlock)))
 
-	cmdLine := buildEscapedCommandLine(exe, args)
 	appName, err := windows.UTF16PtrFromString(exe)
 	if err != nil {
 		return nil, err
 	}
-	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
+	cmdPtr, err := windows.UTF16PtrFromString(buildEscapedCommandLine(exe, args))
 	if err != nil {
 		return nil, err
 	}
@@ -446,15 +389,16 @@ func LaunchInActiveUserSession(exe string, args ...string) (*ManagedProcess, err
 	}
 	desktopPtr, _ := windows.UTF16PtrFromString(`winsta0\default`)
 
-	var si windows.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
-	si.Desktop = desktopPtr
-	si.Flags = windows.STARTF_USESHOWWINDOW
-	si.ShowWindow = windows.SW_HIDE
+	si := windows.StartupInfo{
+		Cb:         uint32(unsafe.Sizeof(windows.StartupInfo{})),
+		Desktop:    desktopPtr,
+		Flags:      windows.STARTF_USESHOWWINDOW,
+		ShowWindow: windows.SW_HIDE,
+	}
 
 	var pi windows.ProcessInformation
 	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | createNoWindow | createSuspended)
-	err = windows.CreateProcessAsUser(
+	if err := windows.CreateProcessAsUser(
 		primaryToken,
 		appName,
 		cmdPtr,
@@ -462,17 +406,14 @@ func LaunchInActiveUserSession(exe string, args ...string) (*ManagedProcess, err
 		nil,
 		false,
 		flags,
-		(*uint16)(unsafe.Pointer(envBlock)),
+		envBlock,
 		workDirPtr,
 		&si,
 		&pi,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, fmt.Errorf("CreateProcessAsUser: %w", err)
 	}
 
-	// Remove the interactive user's implicit WRITE_DAC ownership on both the process and primary thread
-	// before resuming execution.
 	_ = hardenKernelObjectAsAdmin(pi.Process)
 	_ = hardenKernelObjectAsAdmin(pi.Thread)
 
@@ -489,8 +430,6 @@ func LaunchInActiveUserSession(exe string, args ...string) (*ManagedProcess, err
 	}, nil
 }
 
-// AcquireSingleInstanceMutex acquires a named Windows mutex so only one unmanaged session agent
-// runs per interactive user desktop. Returns (releaseFn, true) if acquired, or (nil, false) if already held.
 func AcquireSingleInstanceMutex(name string) (func(), bool) {
 	ptr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
@@ -506,7 +445,5 @@ func AcquireSingleInstanceMutex(name string) (func(), bool) {
 		}
 		return nil, true
 	}
-	return func() {
-		_ = windows.CloseHandle(h)
-	}, true
+	return func() { _ = windows.CloseHandle(h) }, true
 }

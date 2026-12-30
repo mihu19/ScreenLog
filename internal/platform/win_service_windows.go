@@ -13,7 +13,6 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// IsWindowsService reports whether the process was launched by the Windows Service Control Manager.
 func IsWindowsService() bool {
 	ok, err := svc.IsWindowsService()
 	return err == nil && ok
@@ -25,7 +24,7 @@ type serviceHandler struct {
 	onPower func(PowerEvent)
 }
 
-func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
+func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
 	accepted := svc.AcceptStop | svc.AcceptShutdown
 	if h.onPower != nil {
 		accepted |= svc.AcceptPowerEvent | svc.AcceptSessionChange
@@ -76,7 +75,6 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 					}
 				}
 			case svc.Shutdown:
-				// Always allow OS shutdown cleanly so sessions flush before power-off.
 				cancel()
 				s <- svc.Status{State: svc.StopPending}
 				select {
@@ -85,9 +83,7 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 				}
 				return false, 0
 			case svc.Stop:
-				// Only allow manual SCM stop if authorized with master password token.
 				if h.canStop != nil && !h.canStop() {
-					// Keep running; ignore unauthorized stop request.
 					s <- svc.Status{State: svc.Running, Accepts: accepted}
 					continue
 				}
@@ -103,19 +99,15 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 	}
 }
 
-// RunAsWindowsService executes run inside the Windows SCM lifecycle.
 func RunAsWindowsService(serviceName string, run func(ctx context.Context) error, canStop func() bool) error {
 	return RunAsWindowsServiceWithEvents(serviceName, run, canStop, nil)
 }
 
-// RunAsWindowsServiceWithEvents executes run inside the Windows SCM lifecycle and routes
-// kernel-originated SCM power/session notifications to onPower.
 func RunAsWindowsServiceWithEvents(serviceName string, run func(ctx context.Context) error, canStop func() bool, onPower func(PowerEvent)) error {
 	return svc.Run(serviceName, &serviceHandler{run: run, canStop: canStop, onPower: onPower})
 }
 
 func applyServiceHardening(s *mgr.Service, name string) error {
-	// Configure automatic crash recovery: restart after 1s, 2s, 5s.
 	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 1 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
@@ -124,8 +116,6 @@ func applyServiceHardening(s *mgr.Service, name string) error {
 		return fmt.Errorf("set recovery actions for %s: %w", name, err)
 	}
 
-	// Harden service DACL (protected) using absolute System32\sc.exe:
-	// SY=Full, BA=Full, AU=QueryStatus/QueryConfig/Enumerate only (no Stop/Pause/UserControl).
 	sdCmd := exec.Command(systemToolPath("sc.exe"), "sdset", name, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLO;;;AU)")
 	sdCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if out, err := sdCmd.CombinedOutput(); err != nil {
@@ -134,7 +124,6 @@ func applyServiceHardening(s *mgr.Service, name string) error {
 	return nil
 }
 
-// InstallWindowsService registers (or updates & re-hardens) an Automatic LocalSystem service.
 func InstallWindowsService(name, displayName, desc, exePath string, args ...string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -172,7 +161,6 @@ func InstallWindowsService(name, displayName, desc, exePath string, args ...stri
 	return applyServiceHardening(s, name)
 }
 
-// StartWindowsService starts a registered Windows service if it is not already running.
 func StartWindowsService(name string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -186,14 +174,24 @@ func StartWindowsService(name string) error {
 	}
 	defer s.Close()
 
-	st, err := s.Query()
-	if err == nil && (st.State == svc.Running || st.State == svc.StartPending) {
+	if st, err := s.Query(); err == nil && (st.State == svc.Running || st.State == svc.StartPending) {
 		return nil
 	}
 	return s.Start()
 }
 
-// RestartWindowsService stops and restarts a Windows service (used by watchdog on health-check failure).
+func stopAndWaitService(s *mgr.Service, timeout time.Duration) {
+	_, _ = s.Control(svc.Stop)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err != nil || st.State == svc.Stopped {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
 func RestartWindowsService(name string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -207,19 +205,10 @@ func RestartWindowsService(name string) error {
 	}
 	defer s.Close()
 
-	_, _ = s.Control(svc.Stop)
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := s.Query()
-		if err != nil || st.State == svc.Stopped {
-			break
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
+	stopAndWaitService(s, 8*time.Second)
 	return s.Start()
 }
 
-// QueryWindowsServiceRunning returns true if the named Windows service is currently Running.
 func QueryWindowsServiceRunning(name string) (bool, error) {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -240,7 +229,6 @@ func QueryWindowsServiceRunning(name string) (bool, error) {
 	return st.State == svc.Running || st.State == svc.StartPending, nil
 }
 
-// StopAndRemoveWindowsService stops (after auth token is written) and deletes a Windows service.
 func StopAndRemoveWindowsService(name string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -250,18 +238,10 @@ func StopAndRemoveWindowsService(name string) error {
 
 	s, err := m.OpenService(name)
 	if err != nil {
-		return nil // Already removed
+		return nil
 	}
 	defer s.Close()
 
-	_, _ = s.Control(svc.Stop)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := s.Query()
-		if err != nil || st.State == svc.Stopped {
-			break
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
+	stopAndWaitService(s, 10*time.Second)
 	return s.Delete()
 }

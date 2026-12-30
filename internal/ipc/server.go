@@ -25,6 +25,14 @@ import (
 
 const LocalGUIHeader = "X-ScreenLog-GUI"
 
+var forbiddenBrowserHeaders = []string{
+	"Origin",
+	"Referer",
+	"Sec-Fetch-Site",
+	"Sec-Fetch-Mode",
+	"Sec-Fetch-Dest",
+}
+
 type Server struct {
 	cfgMgr     *config.Manager
 	store      *storage.Store
@@ -57,6 +65,7 @@ func NewServer(cfgMgr *config.Manager, store *storage.Store, engine *tracker.Eng
 		selfDir:   filepath.Dir(exe),
 		selfPID:   uint32(os.Getpid()),
 	}
+
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 
@@ -94,8 +103,7 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = s.httpServer.Shutdown(shutCtx)
 	}()
 
-	err = s.httpServer.Serve(ln)
-	if err != nil && err != http.ErrServerClosed {
+	if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
@@ -108,8 +116,7 @@ func (s *Server) getBoundAddr() string {
 }
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
-	// Health probe (no sensitive data).
-	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"stopping": s.stopping.Load(),
@@ -117,11 +124,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		})
 	})
 
-	// Interactive user-session agent endpoints (protected by internal secret + local binary verification).
-	mux.HandleFunc("POST /api/v1/agent/snapshot", s.handleAgentSnapshot)
-	mux.HandleFunc("POST /api/v1/agent/power", s.handleAgentPower)
+	mux.HandleFunc("POST /api/v1/agent/snapshot", s.requireAgentAuth(s.handleAgentSnapshot))
+	mux.HandleFunc("POST /api/v1/agent/power", s.requireAgentAuth(s.handleAgentPower))
 
-	// Local-only native desktop GUI viewer endpoints (no password needed from trusted ScreenLog binary).
 	mux.HandleFunc("GET /api/v1/status", s.requireLocalGUI(s.handleStatus))
 	mux.HandleFunc("GET /api/v1/reports/daily", s.requireLocalGUI(s.handleDailyReport))
 	mux.HandleFunc("GET /api/v1/reports/apps", s.requireLocalGUI(s.handleAppsReport))
@@ -131,23 +136,21 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/reports/tamper", s.requireLocalGUI(s.handleTamperReport))
 	mux.HandleFunc("GET /api/v1/export", s.requireLocalGUI(s.handleExport))
 
-	// Master-password-protected tamper-resistant control endpoints (verified once in middleware).
 	mux.HandleFunc("POST /api/v1/control/pause", s.requireMasterAuth(s.handlePause))
 	mux.HandleFunc("POST /api/v1/control/resume", s.requireMasterAuth(s.handleResume))
 	mux.HandleFunc("POST /api/v1/control/stop", s.requireMasterAuth(s.handleStop))
 	mux.HandleFunc("POST /api/v1/control/purge", s.requireMasterAuth(s.handlePurge))
 	mux.HandleFunc("POST /api/v1/settings", s.requireMasterAuth(s.handleUpdateSettings))
 
-	// No browser dashboard is served; direct browser visits receive 404.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("ScreenLog is a local desktop application. Open it from the Desktop shortcut.\n"))
 	})
 }
 
-// guardMiddleware enforces security headers, loopback-only client IP, strict Host allowlisting
-// (blocking DNS rebinding), and rejects browser cross-origin/fetch-metadata headers globally.
+// guardMiddleware enforces loopback-only clients, strict Host allowlisting
+// (blocking DNS rebinding), and rejects browser fetch headers.
 func (s *Server) guardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -155,21 +158,18 @@ func (s *Server) guardMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 
 		if !isLoopbackRemote(r.RemoteAddr) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "loopback access only"})
+			writeError(w, http.StatusForbidden, "loopback access only")
 			return
 		}
 		if !s.isAllowedHost(r.Host) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid host header"})
+			writeError(w, http.StatusForbidden, "invalid host header")
 			return
 		}
-		// Reject web browser requests (neither screenlog-gui nor timetracker CLI sends these headers).
-		if r.Header.Get("Origin") != "" ||
-			r.Header.Get("Referer") != "" ||
-			r.Header.Get("Sec-Fetch-Site") != "" ||
-			r.Header.Get("Sec-Fetch-Mode") != "" ||
-			r.Header.Get("Sec-Fetch-Dest") != "" {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "browser requests are not allowed"})
-			return
+		for _, hdr := range forbiddenBrowserHeaders {
+			if r.Header.Get(hdr) != "" {
+				writeError(w, http.StatusForbidden, "browser requests are not allowed")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -179,16 +179,12 @@ func (s *Server) isAllowedHost(reqHost string) bool {
 	if reqHost == "" {
 		return false
 	}
-	bound := s.getBoundAddr()
-	_, wantPort, err := net.SplitHostPort(bound)
+	_, wantPort, err := net.SplitHostPort(s.getBoundAddr())
 	if err != nil {
 		return false
 	}
 	host, port, err := net.SplitHostPort(reqHost)
-	if err != nil {
-		return false
-	}
-	if port != wantPort {
+	if err != nil || port != wantPort {
 		return false
 	}
 	switch strings.ToLower(host) {
@@ -208,12 +204,10 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// isTrustedLocalBinary verifies via the OS TCP socket table that the connecting loopback
-// client process is ScreenLog's own installed binary (screenlog-gui.exe or timetracker.exe)
-// in the same directory as the running daemon (or our own PID during tests).
+// isTrustedLocalBinary checks via the OS TCP socket table that the loopback peer
+// is ScreenLog's own binary in the daemon's install directory (or our own PID in tests).
 func (s *Server) isTrustedLocalBinary(r *http.Request) bool {
-	bound := s.getBoundAddr()
-	pid, exePath, ok := platform.LoopbackPeerExecutable(r.RemoteAddr, bound)
+	pid, exePath, ok := platform.LoopbackPeerExecutable(r.RemoteAddr, s.getBoundAddr())
 	if !ok {
 		return false
 	}
@@ -231,15 +225,23 @@ func (s *Server) isTrustedLocalBinary(r *http.Request) bool {
 	return base == "screenlog-gui.exe" || base == "timetracker.exe"
 }
 
-// requireLocalGUI allows passwordless read-only access strictly from the installed ScreenLog
-// desktop GUI/CLI binary, or from any loopback client supplying the valid Master Password.
+func (s *Server) requireAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !auth.ConstantTimeTokenEqual(r.Header.Get(headerInternalSecret), s.cfgMgr.Get().InternalSecret) || !s.isTrustedLocalBinary(r) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) requireLocalGUI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(LocalGUIHeader) == "1" && s.isTrustedLocalBinary(r) {
 			next(w, r)
 			return
 		}
-		if pw := r.Header.Get("X-TT-Master-Password"); pw != "" {
+		if pw := r.Header.Get(headerMasterPassword); pw != "" {
 			ok, err := s.verifyMasterPassword(pw)
 			if err != nil {
 				writeAuthError(w, err)
@@ -250,22 +252,41 @@ func (s *Server) requireLocalGUI(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "local desktop GUI access only"})
+		writeError(w, http.StatusForbidden, "local desktop GUI access only")
+	}
+}
+
+func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pw := r.Header.Get(headerMasterPassword)
+		if pw == "" {
+			writeError(w, http.StatusUnauthorized, "master password authentication required")
+			return
+		}
+		ok, err := s.verifyMasterPassword(pw)
+		if err != nil {
+			writeAuthError(w, err)
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "master password authentication required")
+			return
+		}
+		next(w, r)
 	}
 }
 
 func writeAuthError(w http.ResponseWriter, err error) {
 	if errors.Is(err, auth.ErrRateLimited) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "authentication unavailable"})
+	writeError(w, http.StatusInternalServerError, "authentication unavailable")
 }
 
 func (s *Server) verifyMasterPassword(password string) (bool, error) {
 	ok, err := s.limiter.Verify(func() (bool, error) {
-		cfg := s.cfgMgr.Get()
-		return auth.VerifyPassword(password, cfg.MasterPasswordHash)
+		return auth.VerifyPassword(password, s.cfgMgr.Get().MasterPasswordHash)
 	})
 	if err != nil {
 		return false, err
@@ -277,34 +298,10 @@ func (s *Server) verifyMasterPassword(password string) (bool, error) {
 	return true, nil
 }
 
-func (s *Server) requireMasterAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		pw := r.Header.Get("X-TT-Master-Password")
-		if pw == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "master password authentication required"})
-			return
-		}
-		ok, err := s.verifyMasterPassword(pw)
-		if err != nil {
-			writeAuthError(w, err)
-			return
-		}
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "master password authentication required"})
-			return
-		}
-		next(w, r)
-	}
-}
-
 func (s *Server) handleAgentSnapshot(w http.ResponseWriter, r *http.Request) {
-	if !auth.ConstantTimeTokenEqual(r.Header.Get("X-TT-Internal-Secret"), s.cfgMgr.Get().InternalSecret) || !s.isTrustedLocalBinary(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
-	}
 	var snap tracker.AgentSnapshot
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&snap); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid snapshot"})
+		writeError(w, http.StatusBadRequest, "invalid snapshot")
 		return
 	}
 	s.engine.HandleSnapshot(snap)
@@ -312,23 +309,19 @@ func (s *Server) handleAgentSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentPower(w http.ResponseWriter, r *http.Request) {
-	if !auth.ConstantTimeTokenEqual(r.Header.Get("X-TT-Internal-Secret"), s.cfgMgr.Get().InternalSecret) || !s.isTrustedLocalBinary(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
-	}
 	var ev platform.PowerEvent
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid power event"})
+		writeError(w, http.StatusBadRequest, "invalid power event")
 		return
 	}
 	s.engine.HandlePowerEvent(ev)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.cfgMgr.Get()
 	stats, _ := s.store.GetStats()
-	stats.DBPath = "" // Do not expose internal filesystem paths over local status API.
+	stats.DBPath = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"engine": s.engine.Status(),
 		"stats":  stats,
@@ -343,12 +336,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseTimeRange(r *http.Request, defaultDays int) (time.Time, time.Time, int) {
-	days := defaultDays
-	if dStr := r.URL.Query().Get("days"); dStr != "" {
-		if d, err := strconv.Atoi(dStr); err == nil && d >= 1 && d <= 30 {
-			days = d
-		}
-	}
+	days := parseQueryInt(r, "days", defaultDays, 1, 30)
 	now := time.Now().UTC()
 	from := now.AddDate(0, 0, -days)
 	if fromStr := r.URL.Query().Get("from"); fromStr != "" {
@@ -365,6 +353,14 @@ func parseTimeRange(r *http.Request, defaultDays int) (time.Time, time.Time, int
 	return from, to, days
 }
 
+func parseQueryInt(r *http.Request, key string, fallback, minVal, maxVal int) int {
+	v, err := strconv.Atoi(r.URL.Query().Get(key))
+	if err != nil || v < minVal || v > maxVal {
+		return fallback
+	}
+	return v
+}
+
 func (s *Server) handleDailyReport(w http.ResponseWriter, r *http.Request) {
 	fromStr := strings.TrimSpace(r.URL.Query().Get("from"))
 	toStr := strings.TrimSpace(r.URL.Query().Get("to"))
@@ -374,16 +370,13 @@ func (s *Server) handleDailyReport(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.store.GetDailySummaries(days)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load daily report"})
+		writeError(w, http.StatusInternalServerError, "failed to load daily report")
 		return
 	}
 	if fromStr != "" || toStr != "" {
 		filtered := make([]storage.DailySummary, 0, len(data))
 		for _, d := range data {
-			if fromStr != "" && d.Date < fromStr {
-				continue
-			}
-			if toStr != "" && d.Date > toStr {
+			if (fromStr != "" && d.Date < fromStr) || (toStr != "" && d.Date > toStr) {
 				continue
 			}
 			filtered = append(filtered, d)
@@ -397,7 +390,7 @@ func (s *Server) handleAppsReport(w http.ResponseWriter, r *http.Request) {
 	from, to, _ := parseTimeRange(r, 7)
 	data, err := s.store.GetAppUsageTotals(from, to, 100)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load apps report"})
+		writeError(w, http.StatusInternalServerError, "failed to load apps report")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"apps": data})
@@ -407,7 +400,7 @@ func (s *Server) handleDomainsReport(w http.ResponseWriter, r *http.Request) {
 	from, to, _ := parseTimeRange(r, 7)
 	data, err := s.store.GetDomainUsageTotals(from, to, 50)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load domains report"})
+		writeError(w, http.StatusInternalServerError, "failed to load domains report")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"domains": data})
@@ -415,13 +408,10 @@ func (s *Server) handleDomainsReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionsReport(w http.ResponseWriter, r *http.Request) {
 	from, to, _ := parseTimeRange(r, 1)
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 2000 {
-		limit = 300
-	}
+	limit := parseQueryInt(r, "limit", 300, 1, 2000)
 	data, err := s.store.GetActivitySessions(from, to, limit)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load sessions report"})
+		writeError(w, http.StatusInternalServerError, "failed to load sessions report")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": data})
@@ -431,27 +421,21 @@ func (s *Server) handleBrowserReport(w http.ResponseWriter, r *http.Request) {
 	from, to, _ := parseTimeRange(r, 7)
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	browser := strings.TrimSpace(r.URL.Query().Get("browser"))
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit := parseQueryInt(r, "limit", 200, 1, 1000)
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	if limit <= 0 || limit > 1000 {
-		limit = 200
-	}
 	data, err := s.store.GetBrowserHistory(from, to, search, browser, limit, offset)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load browser report"})
+		writeError(w, http.StatusInternalServerError, "failed to load browser report")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": data})
 }
 
 func (s *Server) handleTamperReport(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
+	limit := parseQueryInt(r, "limit", 200, 1, 500)
 	data, err := s.store.GetTamperEvents(limit)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load tamper report"})
+		writeError(w, http.StatusInternalServerError, "failed to load tamper report")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": data})
@@ -464,7 +448,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		format = "csv"
 	}
 	if format != "csv" && format != "json" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported export format"})
+		writeError(w, http.StatusBadRequest, "unsupported export format")
 		return
 	}
 
@@ -476,11 +460,11 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	case "activity", "sessions", "browser", "tamper":
 	case "all":
 		if format != "json" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind=all is supported for json only"})
+			writeError(w, http.StatusBadRequest, "kind=all is supported for json only")
 			return
 		}
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown export kind"})
+		writeError(w, http.StatusBadRequest, "unknown export kind")
 		return
 	}
 
@@ -496,17 +480,17 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.ExportCSV(w, kind, from, to)
 }
 
-func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePause(w http.ResponseWriter, _ *http.Request) {
 	s.engine.Pause()
 	writeJSON(w, http.StatusOK, map[string]any{"paused": true})
 }
 
-func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
 	s.engine.Resume()
 	writeJSON(w, http.StatusOK, map[string]any{"paused": false})
 }
 
-func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStop(w http.ResponseWriter, _ *http.Request) {
 	s.stopping.Store(true)
 	cfg := s.cfgMgr.Get()
 	_ = watchdog.WriteShutdownAuth(cfg.DataDir, cfg.EffectiveShutdownKey(), "authorized_stop")
@@ -524,7 +508,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
 	res, err := s.store.PurgeOldRecords(r.Context(), cfg.RetentionDays)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "purge failed"})
+		writeError(w, http.StatusInternalServerError, "purge failed")
 		return
 	}
 	_ = s.store.LogTamperEvent("MANUAL_PURGE", "info",
@@ -536,7 +520,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
@@ -571,7 +555,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if pwChanged {
@@ -584,4 +568,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }

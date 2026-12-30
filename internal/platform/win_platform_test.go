@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -30,7 +31,6 @@ func TestWindowsMonitorAndUIAInit(t *testing.T) {
 	t.Logf("Current foreground window: proc=%q title=%q monitor=%q hwnd=%d",
 		win.ProcessName, win.WindowTitle, win.MonitorID, win.WindowHandle)
 
-	// Exercise pure-Go COM IUIAutomation initialization & query against the current window handle.
 	uia := NewBrowserTabExtractor()
 	defer uia.Close()
 	res, err := uia.Extract(win.WindowHandle, win.ProcessName, win.WindowTitle)
@@ -39,7 +39,6 @@ func TestWindowsMonitorAndUIAInit(t *testing.T) {
 	}
 	t.Logf("UIA Extract completed cleanly: title=%q url=%q", res.PageTitle, res.URL)
 
-	// Exercise Windows PE version.dll display name lookup against a standard system binary.
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
@@ -74,7 +73,6 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 		t.Fatalf("expected non-empty .lnk file, err=%v", err)
 	}
 
-	// Second call should see existing shortcut and not recreate it.
 	restored2, err := EnsureProtectedDesktopShortcut(lnk, target, "--bind 127.0.0.1:47821", "ScreenLog Test", false)
 	if err != nil {
 		t.Fatalf("second EnsureProtectedDesktopShortcut failed: %v", err)
@@ -83,8 +81,6 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 		t.Fatalf("expected restored=false when shortcut already exists")
 	}
 
-	// Verify ReadOnly attribute is set and ACL uses allow-only (RX) with no DENY ACE
-	// (explicit DENY ACEs break Windows ShellExecute on .lnk files).
 	if p, err := windows.UTF16PtrFromString(lnk); err == nil {
 		attrs, err := windows.GetFileAttributes(p)
 		if err != nil || (attrs&windows.FILE_ATTRIBUTE_READONLY) == 0 {
@@ -103,25 +99,21 @@ func TestProtectedDesktopShortcut(t *testing.T) {
 		t.Fatalf("expected allow-only (RX) ACE on shortcut, got: %s", string(out))
 	}
 
-	// Standard (non-elevated) users must be blocked from deleting the shortcut directly.
-	// Elevated runners (e.g., GitHub Actions Administrator) hold Administrators:(F) by design.
 	if !IsElevated() {
 		if err := os.Remove(lnk); err == nil {
 			t.Fatalf("expected direct os.Remove on locked shortcut to fail for non-admin user, but it succeeded")
 		}
 	}
 
-	// Authorized removal must unlock and delete cleanly.
 	if err := RemoveProtectedDesktopShortcut(lnk); err != nil {
 		t.Fatalf("RemoveProtectedDesktopShortcut failed: %v", err)
 	}
-	if _, err := os.Stat(lnk); !os.IsNotExist(err) {
+	if _, err := os.Stat(lnk); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected shortcut to be removed")
 	}
 }
 
 func TestLocalDriveExecutableAndLoopbackPeerVerification(t *testing.T) {
-	// UNC & device paths must be rejected to prevent outbound SMB/NTLM auth from SYSTEM.
 	for _, bad := range []string{
 		`\\attacker.example\share\evil.exe`,
 		`//attacker.example/share/evil.exe`,
@@ -142,7 +134,6 @@ func TestLocalDriveExecutableAndLoopbackPeerVerification(t *testing.T) {
 		t.Errorf("expected local System32 notepad.exe path to be allowed")
 	}
 
-	// Verify GetExtendedTcpTable accurately identifies our own PID & exe on a loopback TCP socket.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)

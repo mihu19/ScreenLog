@@ -2,10 +2,6 @@
 <#
 .SYNOPSIS
     Master-Password-Gated Uninstaller for ScreenLog.
-.DESCRIPTION
-    Verifies the Master Password against the stored Argon2id hash before stopping services,
-    removing auto-start entries, unlocking & removing the protected Desktop shortcut,
-    or deleting any files. Fails immediately if password is invalid.
 #>
 [CmdletBinding()]
 param(
@@ -54,8 +50,8 @@ function Remove-ProtectedDesktopShortcut {
         Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction SilentlyContinue
         return
     }
-    & $IcaclsExe $ShortcutPath /L /remove:d "*S-1-5-32-545" 2>$null | Out-Null
     $userSid = "*" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & $IcaclsExe $ShortcutPath /L /remove:d "*S-1-5-32-545" 2>$null | Out-Null
     & $IcaclsExe $ShortcutPath /L /remove:d $userSid 2>$null | Out-Null
     & $IcaclsExe $ShortcutPath /L /reset 2>$null | Out-Null
     Set-ItemProperty -LiteralPath $ShortcutPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
@@ -93,7 +89,6 @@ if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "Administrator privileges are required to uninstall Windows Services."
 }
 
-# Derive authoritative Service Mode install binary from TimeTrackerSvc registry entry (never trust arbitrary $InstallDir or $PSScriptRoot fallback).
 $SvcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\TimeTrackerSvc"
 if (Test-Path $SvcRegPath) {
     $img = (Get-ItemProperty -Path $SvcRegPath -Name ImagePath -ErrorAction SilentlyContinue).ImagePath

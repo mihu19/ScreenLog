@@ -18,11 +18,8 @@ const (
 	sqliteTimeLayout = "2006-01-02 15:04:05"
 )
 
-// DisplayTZ is the computer's local timezone for all timestamps displayed in the ScreenLog GUI.
 var DisplayTZ = time.Local
 
-// TimezoneLabel returns a compact UTC offset label (e.g. "UTC", "UTC+2", "UTC-5", "UTC+5:30")
-// for DisplayTZ at time t.
 func TimezoneLabel(t time.Time) string {
 	if t.IsZero() {
 		t = time.Now()
@@ -44,7 +41,6 @@ func TimezoneLabel(t time.Time) string {
 	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, mins)
 }
 
-// FormatLocalTime converts a stored UTC timestamp string ("2006-01-02 15:04:05") to the computer's local timezone.
 func FormatLocalTime(utcStr string) string {
 	if utcStr == "" {
 		return ""
@@ -56,8 +52,6 @@ func FormatLocalTime(utcStr string) string {
 	return t.In(DisplayTZ).Format(sqliteTimeLayout)
 }
 
-// Client communicates with the local ScreenLog daemon over loopback HTTP.
-// No browser UI is used and no password is needed to view local activity data.
 type Client struct {
 	baseURL string
 	http    *http.Client
@@ -99,17 +93,13 @@ func isLoopbackAddr(addr string) bool {
 	}
 }
 
-func (c *Client) doGet(path string) (*http.Response, error) {
+func (c *Client) getJSON(path string, out any) error {
 	req, err := http.NewRequest(http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set(localGUIHeader, "1")
-	return c.http.Do(req)
-}
-
-func (c *Client) getJSON(path string, out any) error {
-	resp, err := c.doGet(path)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -189,15 +179,16 @@ type ExplorerSnapshot struct {
 	UpdatedAt      time.Time
 }
 
-func (c *Client) FetchAll(days int, selectedDate string, search string) (*ExplorerSnapshot, error) {
+func (c *Client) FetchAll(days int, selectedDate, search string) (*ExplorerSnapshot, error) {
 	if days <= 0 {
 		days = 7
 	}
 	rangeQ := fmt.Sprintf("days=%d", days)
-	if strings.TrimSpace(selectedDate) != "" {
-		d := url.QueryEscape(strings.TrimSpace(selectedDate))
+	if trimmed := strings.TrimSpace(selectedDate); trimmed != "" {
+		d := url.QueryEscape(trimmed)
 		rangeQ = fmt.Sprintf("from=%s&to=%s", d, d)
 	}
+
 	var statusResp struct {
 		Engine struct {
 			Paused         bool   `json:"paused"`
@@ -236,8 +227,8 @@ func (c *Client) FetchAll(days int, selectedDate string, search string) (*Explor
 		Events []BrowserItem `json:"events"`
 	}
 	browserQ := "/api/v1/reports/browser?" + rangeQ + "&limit=300"
-	if strings.TrimSpace(search) != "" {
-		browserQ += "&search=" + url.QueryEscape(strings.TrimSpace(search))
+	if trimmed := strings.TrimSpace(search); trimmed != "" {
+		browserQ += "&search=" + url.QueryEscape(trimmed)
 	}
 	_ = c.getJSON(browserQ, &browserResp)
 
@@ -264,19 +255,15 @@ func (c *Client) FetchAll(days int, selectedDate string, search string) (*Explor
 		Sessions:       sessionsResp.Sessions,
 		UpdatedAt:      time.Now().In(DisplayTZ),
 	}
-
 	for _, d := range dailyResp.Days {
 		snap.ActiveSeconds += d.ActiveSeconds
 		snap.IdleSeconds += d.IdleSeconds
 	}
-
 	return snap, nil
 }
 
 func FormatDuration(sec int64) string {
-	if sec < 0 {
-		sec = 0
-	}
+	sec = max(sec, 0)
 	h := sec / 3600
 	m := (sec % 3600) / 60
 	s := sec % 60

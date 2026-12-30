@@ -30,14 +30,9 @@ var (
 	uwpEnumMap = make(map[uintptr]*uwpEnumState)
 )
 
-// isLocalDriveExecutable verifies that execPath is an absolute local fixed/removable drive path
-// (blocking UNC \\server\share paths that could trigger outbound SMB/NTLM auth or mutex stalls,
-// and blocking Windows device namespaces \\.\ or \\?\).
+// isLocalDriveExecutable rejects UNC and Windows device paths to avoid outbound SMB auth or stalls.
 func isLocalDriveExecutable(execPath string) bool {
-	if len(execPath) < 4 {
-		return false
-	}
-	if strings.HasPrefix(execPath, `\\`) || strings.HasPrefix(execPath, `//`) {
+	if len(execPath) < 4 || strings.HasPrefix(execPath, `\\`) || strings.HasPrefix(execPath, `//`) {
 		return false
 	}
 	drive := execPath[0]
@@ -45,8 +40,7 @@ func isLocalDriveExecutable(execPath string) bool {
 	if !isLetter || execPath[1] != ':' || (execPath[2] != '\\' && execPath[2] != '/') {
 		return false
 	}
-	root := string([]byte{drive, ':', '\\'})
-	rootPtr, err := windows.UTF16PtrFromString(root)
+	rootPtr, err := windows.UTF16PtrFromString(string([]byte{drive, ':', '\\'}))
 	if err != nil {
 		return false
 	}
@@ -54,8 +48,6 @@ func isLocalDriveExecutable(execPath string) bool {
 	return dt == windows.DRIVE_FIXED || dt == windows.DRIVE_REMOVABLE
 }
 
-// readExecutableDisplayName reads FileDescription (falling back to ProductName) from a
-// local Windows executable's embedded PE version resource, caching results per path.
 func readExecutableDisplayName(execPath string) string {
 	if !isLocalDriveExecutable(execPath) {
 		return ""
@@ -104,11 +96,11 @@ func queryPEVersionDisplayName(execPath string) string {
 	if r == 0 {
 		return ""
 	}
+	defer runtime.KeepAlive(buf)
 
 	base := uintptr(unsafe.Pointer(&buf[0]))
 	bufLen := uintptr(len(buf))
 
-	// Build candidate language/codepage prefixes from \VarFileInfo\Translation plus common defaults.
 	var langs []string
 	var transPtr uintptr
 	var transLen uint32
@@ -120,18 +112,11 @@ func queryPEVersionDisplayName(execPath string) string {
 		uintptr(unsafe.Pointer(&transLen)),
 	); ok != 0 && transPtr >= base && transPtr < base+bufLen && transLen >= 4 {
 		off := transPtr - base
-		if (off % 2) == 0 {
-			avail := int((bufLen - off) / 4)
-			count := int(transLen / 4)
-			if count > avail {
-				count = avail
-			}
-			if count > 4 {
-				count = 4
-			}
+		if off%2 == 0 {
+			count := min(int(transLen/4), int((bufLen-off)/4), 4)
 			if count > 0 {
 				pairs := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[off])), count*2)
-				for i := 0; i < count; i++ {
+				for i := range count {
 					langs = append(langs, fmt.Sprintf("%04x%04x", pairs[i*2], pairs[i*2+1]))
 				}
 			}
@@ -142,12 +127,10 @@ func queryPEVersionDisplayName(execPath string) string {
 	for _, field := range []string{"FileDescription", "ProductName"} {
 		for _, lang := range langs {
 			if val := queryVersionString(buf, fmt.Sprintf(`\StringFileInfo\%s\%s`, lang, field)); val != "" {
-				runtime.KeepAlive(buf)
 				return val
 			}
 		}
 	}
-	runtime.KeepAlive(buf)
 	return ""
 }
 
@@ -159,6 +142,8 @@ func queryVersionString(buf []byte, subBlock string) string {
 	if err != nil {
 		return ""
 	}
+	defer runtime.KeepAlive(buf)
+
 	base := uintptr(unsafe.Pointer(&buf[0]))
 	bufLen := uintptr(len(buf))
 
@@ -171,30 +156,17 @@ func queryVersionString(buf []byte, subBlock string) string {
 		uintptr(unsafe.Pointer(&valLen)),
 	)
 	if ok == 0 || valPtr < base || valPtr >= base+bufLen || valLen == 0 {
-		runtime.KeepAlive(buf)
 		return ""
 	}
 	off := valPtr - base
-	if (off % 2) != 0 {
-		runtime.KeepAlive(buf)
+	if off%2 != 0 {
 		return ""
 	}
-	maxChars := int((bufLen - off) / 2)
-	n := int(valLen)
-	if n > maxChars {
-		n = maxChars
-	}
-	if n > 512 {
-		n = 512
-	}
+	n := min(int(valLen), int((bufLen-off)/2), 512)
 	if n <= 0 {
-		runtime.KeepAlive(buf)
 		return ""
 	}
-	slice := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[off])), n)
-	res := strings.TrimSpace(syscall.UTF16ToString(slice))
-	runtime.KeepAlive(buf)
-	return res
+	return strings.TrimSpace(syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&buf[off])), n)))
 }
 
 type uwpEnumState struct {
@@ -203,7 +175,7 @@ type uwpEnumState struct {
 	execPath string
 }
 
-func enumUWPChildProc(childHwnd uintptr, lParam uintptr) uintptr {
+func enumUWPChildProc(childHwnd, lParam uintptr) uintptr {
 	uwpEnumMu.Lock()
 	st := uwpEnumMap[lParam]
 	uwpEnumMu.Unlock()
@@ -214,19 +186,17 @@ func enumUWPChildProc(childHwnd uintptr, lParam uintptr) uintptr {
 	var pid uint32
 	procGetWindowThreadProcessId.Call(childHwnd, uintptr(unsafe.Pointer(&pid)))
 	if pid == 0 || pid == st.hostPID {
-		return 1 // continue
+		return 1
 	}
 	exe := getProcessImagePath(pid)
 	if exe == "" || strings.EqualFold(filepath.Base(exe), "ApplicationFrameHost.exe") {
-		return 1 // continue
+		return 1
 	}
 	st.childPID = pid
 	st.execPath = exe
-	return 0 // stop, found real UWP app process
+	return 0
 }
 
-// unwrapUWPWindow resolves the real hosted UWP/Microsoft Store application process behind
-// an ApplicationFrameHost.exe top-level window using an integer callback token (no Go pointer in lParam).
 func unwrapUWPWindow(hwnd uintptr, hostPID uint32) (uint32, string, string) {
 	st := &uwpEnumState{hostPID: hostPID}
 

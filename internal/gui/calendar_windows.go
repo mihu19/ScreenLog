@@ -4,6 +4,7 @@ package gui
 
 import (
 	"fmt"
+	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -37,8 +38,8 @@ var (
 )
 
 type calHit struct {
-	kind string // "prev", "next", "day", "today", "clear"
-	date string // YYYY-MM-DD when kind == "day"
+	kind string
+	date string
 	rect winRect
 }
 
@@ -83,8 +84,6 @@ func (a *explorerWindow) toggleCalendarPopup(anchor winRect) {
 	}
 
 	today := localToday()
-	minDate := today.AddDate(0, 0, -30)
-
 	viewY, viewM := today.Year(), today.Month()
 	a.mu.Lock()
 	sel := a.selectedDate
@@ -99,7 +98,7 @@ func (a *explorerWindow) toggleCalendarPopup(anchor winRect) {
 		owner:     a,
 		viewYear:  viewY,
 		viewMonth: viewM,
-		minDate:   minDate,
+		minDate:   today.AddDate(0, 0, -30),
 		maxDate:   today,
 		hoverIdx:  -1,
 	}
@@ -108,22 +107,11 @@ func (a *explorerWindow) toggleCalendarPopup(anchor winRect) {
 	pt := winPoint{X: anchor.Left, Y: anchor.Bottom + a.s(4)}
 	procClientToScreen.Call(a.hwnd, uintptr(unsafe.Pointer(&pt)))
 
-	pw := a.s(254)
-	ph := a.s(276)
+	pw, ph := a.s(254), a.s(276)
 	screenW, _, _ := procGetSystemMetrics.Call(smCXScreen)
 	screenH, _, _ := procGetSystemMetrics.Call(smCYScreen)
-	if pt.X+pw > int32(screenW)-8 {
-		pt.X = int32(screenW) - pw - 8
-	}
-	if pt.Y+ph > int32(screenH)-8 {
-		pt.Y = int32(screenH) - ph - 8
-	}
-	if pt.X < 8 {
-		pt.X = 8
-	}
-	if pt.Y < 8 {
-		pt.Y = 8
-	}
+	pt.X = max(min(pt.X, int32(screenW)-pw-8), 8)
+	pt.Y = max(min(pt.Y, int32(screenH)-ph-8), 8)
 
 	empty, _ := windows.UTF16PtrFromString("")
 	hwnd, _, _ := procCreateWindowExW.Call(
@@ -153,6 +141,15 @@ func (c *calendarPopup) canGoNext() bool {
 	return !nextMonthFirst.After(c.maxDate)
 }
 
+func (c *calendarPopup) hitIndexAt(x, y int32) int {
+	for i, h := range c.hits {
+		if h.rect.contains(x, y) {
+			return i
+		}
+	}
+	return -1
+}
+
 func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	cal := activeCal
 	if cal == nil || cal.hwnd != hwnd {
@@ -165,7 +162,7 @@ func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 1
 
 	case wmActivate:
-		if (wParam & 0xFFFF) == 0 { // WA_INACTIVE
+		if (wParam & 0xFFFF) == 0 {
 			procDestroyWindow.Call(hwnd)
 			return 0
 		}
@@ -177,15 +174,7 @@ func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmMouseMove:
-		x := int32(int16(lParam & 0xFFFF))
-		y := int32(int16((lParam >> 16) & 0xFFFF))
-		idx := -1
-		for i, h := range cal.hits {
-			if x >= h.rect.Left && x <= h.rect.Right && y >= h.rect.Top && y <= h.rect.Bottom {
-				idx = i
-				break
-			}
-		}
+		idx := cal.hitIndexAt(lParamCoords(lParam))
 		if idx != cal.hoverIdx {
 			cal.hoverIdx = idx
 			procInvalidateRect.Call(hwnd, 0, 0)
@@ -203,37 +192,8 @@ func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmLButtonUp:
-		x := int32(int16(lParam & 0xFFFF))
-		y := int32(int16((lParam >> 16) & 0xFFFF))
-		for _, h := range cal.hits {
-			if x >= h.rect.Left && x <= h.rect.Right && y >= h.rect.Top && y <= h.rect.Bottom {
-				switch h.kind {
-				case "prev":
-					if cal.canGoPrev() {
-						t := time.Date(cal.viewYear, cal.viewMonth, 1, 0, 0, 0, 0, DisplayTZ).AddDate(0, -1, 0)
-						cal.viewYear, cal.viewMonth = t.Year(), t.Month()
-						cal.hoverIdx = -1
-						procInvalidateRect.Call(hwnd, 0, 0)
-					}
-				case "next":
-					if cal.canGoNext() {
-						t := time.Date(cal.viewYear, cal.viewMonth, 1, 0, 0, 0, 0, DisplayTZ).AddDate(0, 1, 0)
-						cal.viewYear, cal.viewMonth = t.Year(), t.Month()
-						cal.hoverIdx = -1
-						procInvalidateRect.Call(hwnd, 0, 0)
-					}
-				case "day":
-					cal.owner.setSelectedDate(h.date)
-					procDestroyWindow.Call(hwnd)
-				case "today":
-					cal.owner.setSelectedDate(localToday().Format("2006-01-02"))
-					procDestroyWindow.Call(hwnd)
-				case "clear":
-					cal.owner.clearSelectedDate()
-					procDestroyWindow.Call(hwnd)
-				}
-				return 0
-			}
+		if idx := cal.hitIndexAt(lParamCoords(lParam)); idx >= 0 {
+			cal.handleHit(cal.hits[idx])
 		}
 		return 0
 
@@ -250,6 +210,34 @@ func calendarWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 	return r
+}
+
+func (c *calendarPopup) handleHit(h calHit) {
+	switch h.kind {
+	case "prev":
+		if c.canGoPrev() {
+			t := time.Date(c.viewYear, c.viewMonth, 1, 0, 0, 0, 0, DisplayTZ).AddDate(0, -1, 0)
+			c.viewYear, c.viewMonth = t.Year(), t.Month()
+			c.hoverIdx = -1
+			procInvalidateRect.Call(c.hwnd, 0, 0)
+		}
+	case "next":
+		if c.canGoNext() {
+			t := time.Date(c.viewYear, c.viewMonth, 1, 0, 0, 0, 0, DisplayTZ).AddDate(0, 1, 0)
+			c.viewYear, c.viewMonth = t.Year(), t.Month()
+			c.hoverIdx = -1
+			procInvalidateRect.Call(c.hwnd, 0, 0)
+		}
+	case "day":
+		c.owner.setSelectedDate(h.date)
+		procDestroyWindow.Call(c.hwnd)
+	case "today":
+		c.owner.setSelectedDate(localToday().Format("2006-01-02"))
+		procDestroyWindow.Call(c.hwnd)
+	case "clear":
+		c.owner.clearSelectedDate()
+		procDestroyWindow.Call(c.hwnd)
+	}
 }
 
 func (c *calendarPopup) paint() {
@@ -283,50 +271,27 @@ func (c *calendarPopup) paint() {
 	c.hits = nil
 	pad := a.s(10)
 
-	// Header: < Month YYYY >
 	hdrTop := a.s(8)
 	hdrH := a.s(26)
 	prevRc := winRect{pad, hdrTop, pad + a.s(26), hdrTop + hdrH}
 	nextRc := winRect{w - pad - a.s(26), hdrTop, w - pad, hdrTop + hdrH}
 
-	prevCol := colDisabledText
-	if c.canGoPrev() {
-		prevCol = colText
-		idx := len(c.hits)
-		c.hits = append(c.hits, calHit{kind: "prev", rect: prevRc})
-		if c.hoverIdx == idx {
-			a.drawBorderBox(memDC, prevRc, a.s(4), colHoverFill, colHoverFill)
-		}
-	}
-	a.drawText(memDC, "<", prevRc, a.fontUIBold, prevCol, dtCenter|dtVCenter|dtSingleLine)
-
-	nextCol := colDisabledText
-	if c.canGoNext() {
-		nextCol = colText
-		idx := len(c.hits)
-		c.hits = append(c.hits, calHit{kind: "next", rect: nextRc})
-		if c.hoverIdx == idx {
-			a.drawBorderBox(memDC, nextRc, a.s(4), colHoverFill, colHoverFill)
-		}
-	}
-	a.drawText(memDC, ">", nextRc, a.fontUIBold, nextCol, dtCenter|dtVCenter|dtSingleLine)
+	c.drawNavButton(memDC, "prev", "<", prevRc, c.canGoPrev())
+	c.drawNavButton(memDC, "next", ">", nextRc, c.canGoNext())
 
 	monthTitle := fmt.Sprintf("%s %d", c.viewMonth.String(), c.viewYear)
 	a.drawText(memDC, monthTitle, winRect{prevRc.Right, hdrTop, nextRc.Left, hdrTop + hdrH}, a.fontUIBold, colText, dtCenter|dtVCenter|dtSingleLine)
 
-	// Weekday row (Monday first)
 	wkTop := hdrTop + hdrH + a.s(6)
 	cellW := (w - pad*2) / 7
 	cellH := a.s(26)
-	wkNames := []string{"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"}
-	for i, name := range wkNames {
+	for i, name := range []string{"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"} {
 		x := pad + int32(i)*cellW
 		a.drawText(memDC, name, winRect{x, wkTop, x + cellW, wkTop + a.s(20)}, a.fontSmall, colMuted, dtCenter|dtVCenter|dtSingleLine)
 	}
 
-	// Day grid
 	first := time.Date(c.viewYear, c.viewMonth, 1, 0, 0, 0, 0, DisplayTZ)
-	offset := (int(first.Weekday()) + 6) % 7 // Monday = 0, Sunday = 6
+	offset := (int(first.Weekday()) + 6) % 7
 	daysInMonth := first.AddDate(0, 1, -1).Day()
 	todayStr := c.maxDate.Format("2006-01-02")
 
@@ -337,18 +302,16 @@ func (c *calendarPopup) paint() {
 	gridTop := wkTop + a.s(22)
 	for d := 1; d <= daysInMonth; d++ {
 		slot := offset + (d - 1)
-		row := slot / 7
-		col := slot % 7
-		x := pad + int32(col)*cellW
-		y := gridTop + int32(row)*cellH
+		x := pad + int32(slot%7)*cellW
+		y := gridTop + int32(slot/7)*cellH
 		cellRc := winRect{x + a.s(2), y + a.s(1), x + cellW - a.s(2), y + cellH - a.s(1)}
 
 		curDate := time.Date(c.viewYear, c.viewMonth, d, 0, 0, 0, 0, DisplayTZ)
 		dateStr := curDate.Format("2006-01-02")
-		inRange := !curDate.Before(c.minDate) && !curDate.After(c.maxDate)
+		dayText := strconv.Itoa(d)
 
-		if !inRange {
-			a.drawText(memDC, fmt.Sprintf("%d", d), cellRc, a.fontSmall, colDisabledText, dtCenter|dtVCenter|dtSingleLine)
+		if curDate.Before(c.minDate) || curDate.After(c.maxDate) {
+			a.drawText(memDC, dayText, cellRc, a.fontSmall, colDisabledText, dtCenter|dtVCenter|dtSingleLine)
 			continue
 		}
 
@@ -357,15 +320,13 @@ func (c *calendarPopup) paint() {
 
 		isSelected := dateStr == selStr
 		isToday := dateStr == todayStr
-		isHover := c.hoverIdx == idx
-
 		txtCol := colText
 		font := a.fontUI
 		if isSelected {
 			a.drawBorderBox(memDC, cellRc, a.s(6), colAccentBlue, colAccentBlue)
 			txtCol = colWhite
 			font = a.fontUIBold
-		} else if isHover {
+		} else if c.hoverIdx == idx {
 			border := colHoverFill
 			if isToday {
 				border = colAccentBlue
@@ -377,10 +338,9 @@ func (c *calendarPopup) paint() {
 			font = a.fontUIBold
 		}
 
-		a.drawText(memDC, fmt.Sprintf("%d", d), cellRc, font, txtCol, dtCenter|dtVCenter|dtSingleLine)
+		a.drawText(memDC, dayText, cellRc, font, txtCol, dtCenter|dtVCenter|dtSingleLine)
 	}
 
-	// Bottom footer bar: Today | All (Clear)
 	footH := a.s(34)
 	footTop := h - footH
 	a.fillBox(memDC, winRect{1, footTop, w - 1, h - 1}, colChromeBg)
@@ -404,4 +364,18 @@ func (c *calendarPopup) paint() {
 	a.drawText(memDC, "Clear Date", clearBtnRc, a.fontUI, colMuted, dtCenter|dtVCenter|dtSingleLine)
 
 	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, srcCopy)
+}
+
+func (c *calendarPopup) drawNavButton(hdc uintptr, kind, label string, rc winRect, enabled bool) {
+	a := c.owner
+	col := colDisabledText
+	if enabled {
+		col = colText
+		idx := len(c.hits)
+		c.hits = append(c.hits, calHit{kind: kind, rect: rc})
+		if c.hoverIdx == idx {
+			a.drawBorderBox(hdc, rc, a.s(4), colHoverFill, colHoverFill)
+		}
+	}
+	a.drawText(hdc, label, rc, a.fontUIBold, col, dtCenter|dtVCenter|dtSingleLine)
 }

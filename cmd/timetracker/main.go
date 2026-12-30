@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -156,8 +157,7 @@ func promptPasswordInteractive(prompt string) (string, error) {
 		}
 		return string(b), nil
 	}
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil && len(line) == 0 {
 		return "", err
 	}
@@ -167,11 +167,9 @@ func promptPasswordInteractive(prompt string) (string, error) {
 func requireMasterPassword(cfgMgr *config.Manager) (string, error) {
 	cfg := cfgMgr.Get()
 	st, dbErr := storage.Open(cfg.DBPath)
-	if dbErr == nil {
-		defer st.Close()
-	}
 	var limiter *auth.RateLimiter
 	if dbErr == nil {
+		defer st.Close()
 		limiter = auth.NewPersistentRateLimiter(st)
 	} else {
 		limiter = auth.NewRateLimiter()
@@ -199,6 +197,13 @@ func requireMasterPassword(cfgMgr *config.Manager) (string, error) {
 	return pw, nil
 }
 
+func canStopFunc(cfgMgr *config.Manager) func() bool {
+	return func() bool {
+		c := cfgMgr.Get()
+		return watchdog.HasValidShutdownAuth(c.DataDir, c.EffectiveShutdownKey())
+	}
+}
+
 func cmdSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "Directory for protected config and SQLite database")
@@ -222,7 +227,7 @@ func cmdSetup(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pw1) < auth.MinPasswordLength {
+	if utf8.RuneCountInString(pw1) < auth.MinPasswordLength {
 		return auth.ErrPasswordTooShort
 	}
 	if os.Getenv("TIMETRACKER_MASTER_PASSWORD") == "" {
@@ -361,10 +366,6 @@ func runMainService(dataDir string) error {
 	if err != nil {
 		return err
 	}
-	canStop := func() bool {
-		c := cfgMgr.Get()
-		return watchdog.HasValidShutdownAuth(c.DataDir, c.EffectiveShutdownKey())
-	}
 	powerCh := make(chan platform.PowerEvent, 16)
 	onPower := func(ev platform.PowerEvent) {
 		select {
@@ -374,7 +375,7 @@ func runMainService(dataDir string) error {
 	}
 	return platform.RunAsWindowsServiceWithEvents(config.MainServiceName, func(ctx context.Context) error {
 		return runDaemonCore(ctx, dataDir, true, false, powerCh)
-	}, canStop, onPower)
+	}, canStopFunc(cfgMgr), onPower)
 }
 
 func runWatchdogService(dataDir string) error {
@@ -382,22 +383,17 @@ func runWatchdogService(dataDir string) error {
 	if err != nil {
 		return err
 	}
-	canStop := func() bool {
-		c := cfgMgr.Get()
-		return watchdog.HasValidShutdownAuth(c.DataDir, c.EffectiveShutdownKey())
-	}
 	return platform.RunAsWindowsService(config.WatchdogServiceName, func(ctx context.Context) error {
 		_ = platform.HardenCurrentProcessDACL()
 		return watchdog.RunServiceWatchdog(ctx, cfgMgr)
-	}, canStop)
+	}, canStopFunc(cfgMgr))
 }
 
-func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fromWatchdog bool, scmPowerCh <-chan platform.PowerEvent) error {
+func runDaemonCore(parentCtx context.Context, dataDir string, asService, fromWatchdog bool, scmPowerCh <-chan platform.PowerEvent) error {
 	cfgMgr, err := config.Load(dataDir)
 	if err != nil {
 		return err
 	}
-	// Ensure upgraded configs automatically get a dedicated ShutdownSigningKey separate from agent InternalSecret.
 	if cfgMgr.Get().ShutdownSigningKey == "" {
 		if shutKey, kErr := auth.GenerateRandomHex(32); kErr == nil {
 			_ = cfgMgr.Update(func(c *config.Config) error {
@@ -458,7 +454,6 @@ func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fr
 
 	exe, _ := os.Executable()
 	if exe != "" {
-		// Write non-sensitive read-only agent.json alongside timetracker.exe (never includes ShutdownSigningKey).
 		_ = config.WriteAgentConfig(filepath.Dir(exe), cfg)
 	}
 	go startShortcutGuard(ctx, cfgMgr, store, exe, asService)
@@ -476,9 +471,7 @@ func runDaemonCore(parentCtx context.Context, dataDir string, asService bool, fr
 					Window:      win,
 					IdleSeconds: int64(idleDur.Seconds()),
 				})
-			}, func(pev platform.PowerEvent) {
-				engine.HandlePowerEvent(pev)
-			})
+			}, engine.HandlePowerEvent)
 		}()
 
 		sigCh := make(chan os.Signal, 2)
@@ -515,8 +508,7 @@ func cmdAgent(args []string) error {
 	}
 	platform.HideOwnConsoleWindow()
 
-	// Unmanaged logon-task fallback uses a single-instance mutex; service-managed agents
-	// are tracked directly by process handle inside TimeTrackerSvc (immune to mutex squatting).
+	// Unmanaged logon-task fallback uses a mutex; service-managed agents are tracked by process handle.
 	if !*managed {
 		releaseMutex, ok := platform.AcquireSingleInstanceMutex(`Local\ScreenLogSessionAgent`)
 		if !ok {
@@ -558,8 +550,6 @@ func cmdAgent(args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Only stop when the daemon itself reports an authorized shutdown via /api/v1/health
-	// (never inspect user-writable TIMETRACKER_DATA_DIR for .shutdown_auth).
 	go func() {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
@@ -576,10 +566,13 @@ func cmdAgent(args []string) error {
 		}
 	}()
 
-	var lastUIA time.Time
-	var lastUIAHwnd uintptr
-	var lastUIATitle string
-	var cachedURL, cachedTitle string
+	var (
+		lastUIA      time.Time
+		lastUIAHwnd  uintptr
+		lastUIATitle string
+		cachedURL    string
+		cachedTitle  string
+	)
 
 	return monitor.Start(ctx, func(win platform.WindowSnapshot) {
 		idleDur, _ := monitor.IdleDuration()
@@ -587,8 +580,11 @@ func cmdAgent(args []string) error {
 			Window:      win,
 			IdleSeconds: int64(idleDur.Seconds()),
 		}
-		// Extract browser URL & title natively via Windows UI Automation inside the active desktop session.
 		if win.IsBrowser && win.WindowHandle != 0 {
+			if win.WindowHandle != lastUIAHwnd {
+				cachedURL = ""
+				cachedTitle = ""
+			}
 			if win.WindowHandle != lastUIAHwnd || win.WindowTitle != lastUIATitle || time.Since(lastUIA) >= 2*time.Second {
 				if info, err := uia.Extract(win.WindowHandle, win.ProcessName, win.WindowTitle); err == nil {
 					cachedURL = info.URL
@@ -663,8 +659,7 @@ func cmdStatus(args []string) error {
 		return err
 	}
 	cfg := cfgMgr.Get()
-	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
-	st, err := client.GetStatus(pw)
+	st, err := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret).GetStatus(pw)
 	if err != nil {
 		fmt.Printf("Daemon is NOT reachable at http://%s (%v)\n", cfg.BindAddr, err)
 		return nil
@@ -813,8 +808,7 @@ func cmdControl(action string, args []string) error {
 		return err
 	}
 	cfg := cfgMgr.Get()
-	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
-	if err := client.ControlAction(action, pw); err != nil {
+	if err := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret).ControlAction(action, pw); err != nil {
 		return err
 	}
 	fmt.Printf("Action %q succeeded.\n", action)
@@ -840,10 +834,7 @@ func cmdStop(args []string) error {
 	if err := watchdog.WriteShutdownAuth(cfg.DataDir, cfg.EffectiveShutdownKey(), "cli_stop"); err != nil {
 		return err
 	}
-
-	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
-	_ = client.ControlAction("stop", pw)
-
+	_ = ipc.NewClient(cfg.BindAddr, cfg.InternalSecret).ControlAction("stop", pw)
 	fmt.Println("Authorized shutdown signal delivered. Tracker and watchdog are stopping cleanly.")
 	return nil
 }
@@ -874,7 +865,6 @@ func cmdPasswd(args []string) error {
 		return errors.New("passwords do not match")
 	}
 
-	// If the daemon is running, rotate via IPC so its in-memory config updates immediately.
 	cfg := cfgMgr.Get()
 	client := ipc.NewClient(cfg.BindAddr, cfg.InternalSecret)
 	if client.Healthy() {
@@ -934,12 +924,9 @@ func cmdInstallService(args []string) error {
 	}
 	exe, _ = filepath.Abs(exe)
 
-	// Verify the binary resides in an admin-only Program Files directory (blocks LocalSystem LPE).
 	if err := platform.VerifyAdminOnlyInstallDir(exe); err != nil {
 		return fmt.Errorf("install directory security check failed: %w", err)
 	}
-
-	// Harden DataDir ownership & ACLs BEFORE modifying config.json and fail closed on error.
 	if err := platform.LockDataDirACLs(*dataDir); err != nil {
 		return fmt.Errorf("failed to harden data directory ACLs: %w", err)
 	}
@@ -948,7 +935,6 @@ func cmdInstallService(args []string) error {
 	if err != nil {
 		return err
 	}
-
 	if err := cfgMgr.Update(func(c *config.Config) error {
 		c.ServiceMode = true
 		if c.ShutdownSigningKey == "" {
@@ -969,7 +955,6 @@ func cmdInstallService(args []string) error {
 	); err != nil {
 		return err
 	}
-
 	if err := platform.InstallWindowsService(
 		config.WatchdogServiceName,
 		"TimeTracker Watchdog Service",
@@ -1056,8 +1041,7 @@ func startShortcutGuard(ctx context.Context, cfgMgr *config.Manager, store *stor
 	}
 
 	resolveTarget := func() (string, string) {
-		cfg := cfgMgr.Get()
-		bind := cfg.BindAddr
+		bind := cfgMgr.Get().BindAddr
 		if bind == "" {
 			bind = config.DefaultBindAddr
 		}
@@ -1068,7 +1052,6 @@ func startShortcutGuard(ctx context.Context, cfgMgr *config.Manager, store *stor
 		return exe, fmt.Sprintf("gui --bind %s", bind)
 	}
 
-	// Ensure shortcut exists immediately on startup (initial creation is not a tamper alert).
 	target, targetArgs := resolveTarget()
 	_, _ = platform.EnsureProtectedDesktopShortcut(
 		shortcutPath, target, targetArgs, "ScreenLog - Local Activity Monitor", serviceMode,
@@ -1102,9 +1085,7 @@ func startShortcutGuard(ctx context.Context, cfgMgr *config.Manager, store *stor
 }
 
 func fmtDur(sec int64) string {
-	if sec < 0 {
-		sec = 0
-	}
+	sec = max(sec, 0)
 	h := sec / 3600
 	m := (sec % 3600) / 60
 	s := sec % 60
@@ -1117,10 +1098,10 @@ func fmtDur(sec int64) string {
 	return fmt.Sprintf("%ds", s)
 }
 
-func trunc(s string, max int) string {
+func trunc(s string, maxRunes int) string {
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= maxRunes {
 		return s
 	}
-	return string(r[:max-1]) + "…"
+	return string(r[:maxRunes-1]) + "…"
 }

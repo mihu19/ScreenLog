@@ -2,16 +2,9 @@
 <#
 .SYNOPSIS
     In-place one-line updater for ScreenLog (no uninstall/reinstall required).
-.DESCRIPTION
-    Downloads the latest ScreenLog-Portable.zip from GitHub Releases into an ACL-hardened staging
-    folder, strictly verifies its SHA-256 checksum, authorizes a clean stop with your Master Password,
-    replaces the binaries in place (preserving your Master Password, config, and 30-day SQLite history),
-    and restarts ScreenLog automatically.
 .EXAMPLE
-    # Update Service Mode installation (run in Administrator PowerShell):
     irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1 | iex
 .EXAMPLE
-    # Update Portable User Mode installation (regular PowerShell):
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mihu19/ScreenLog/main/scripts/web-update.ps1))) -PortableUserMode
 #>
 [CmdletBinding()]
@@ -44,7 +37,8 @@ function Invoke-SystemTool {
     try {
         $out = & $ExePath @ArgsList 2>&1
         $code = $LASTEXITCODE
-    } finally {
+    }
+    finally {
         $ErrorActionPreference = $prev
     }
     if ($code -ne 0) {
@@ -64,12 +58,11 @@ function Set-HardenedInstallDirACLs {
     if ($badLink) {
         throw "Refusing to harden directory containing reparse point: $($badLink.FullName)"
     }
-    # Reclaim Administrators ownership via takeown.exe (uses SeTakeOwnershipPrivilege; works even on empty-DACL files).
     Invoke-SystemTool -ExePath $TakeownExe -ArgsList @("/F", $Dir, "/A")
     foreach ($c in $children) {
         Invoke-SystemTool -ExePath $TakeownExe -ArgsList @("/F", $c.FullName, "/A")
     }
-    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files).
+    # Apply /inheritance:r + (OI)(CI) only to the directory, never /T onto files.
     Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX")
     if ($children.Count -gt 0) {
         Invoke-SystemIcacls @("$Dir\*", "/L", "/reset", "/T", "/C")
@@ -78,8 +71,7 @@ function Set-HardenedInstallDirACLs {
 
 function New-AdminLockedTempDir {
     param([string]$Prefix)
-    $base = Join-Path $env:SystemRoot "Temp"
-    $path = Join-Path $base ($Prefix + [Guid]::NewGuid().ToString("N"))
+    $path = Join-Path (Join-Path $env:SystemRoot "Temp") ($Prefix + [Guid]::NewGuid().ToString("N"))
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $sec.SetAccessRuleProtection($true, $false)
     $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
@@ -93,6 +85,22 @@ function New-AdminLockedTempDir {
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, $full, $inh, $prop, $allow)))
     [void][System.IO.Directory]::CreateDirectory($path, $sec)
     return $path
+}
+
+function Assert-ZipChecksum {
+    param([string]$ZipPath, [string]$ChecksumUrl, [string]$TempDir)
+    $checksumPath = Join-Path $TempDir "checksums.txt"
+    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $checksumPath -UseBasicParsing
+    $expectedLine = Get-Content -LiteralPath $checksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
+    if (-not $expectedLine) {
+        throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Update aborted."
+    }
+    $expectedHash = ($expectedLine -split "\s+")[0].Trim().ToLowerInvariant()
+    $actualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 checksum mismatch! Expected $expectedHash, got $actualHash."
+    }
+    Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
 }
 
 function Expand-ScreenLogZipSafe {
@@ -122,7 +130,8 @@ function Expand-ScreenLogZipSafe {
             }
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
         }
-    } finally {
+    }
+    finally {
         $archive.Dispose()
     }
 }
@@ -145,7 +154,6 @@ if ($Version -ne "latest" -and $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-]
     throw "Invalid Version parameter: $Version"
 }
 
-# Auto-detect Portable installation if Service Mode is not installed.
 if (-not $PortableUserMode) {
     $SvcExe = Join-Path $InstallDir "timetracker.exe"
     $PortExe = Join-Path $PortableDir "timetracker.exe"
@@ -208,21 +216,9 @@ try {
     Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath -UseBasicParsing
 
     if (-not $SkipChecksum) {
-        $ChecksumPath = Join-Path $TempDir "checksums.txt"
-        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $ChecksumPath -UseBasicParsing
-        $ExpectedLine = Get-Content -LiteralPath $ChecksumPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?ScreenLog-Portable\.zip$' } | Select-Object -First 1
-        if (-not $ExpectedLine) {
-            throw "SHA-256 checksum entry for ScreenLog-Portable.zip not found in checksums.txt. Update aborted."
-        }
-        $ExpectedHash = ($ExpectedLine -split "\s+")[0].Trim().ToLowerInvariant()
-        $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ActualHash -ne $ExpectedHash) {
-            throw "SHA-256 checksum mismatch! Expected $ExpectedHash, got $ActualHash."
-        }
-        Write-Host "      SHA-256 checksum verified." -ForegroundColor Green
+        Assert-ZipChecksum -ZipPath $ZipPath -ChecksumUrl $ChecksumUrl -TempDir $TempDir
     }
 
-    # Ensure existing binaries have healthy inherited ACLs before invoking stop (recovers any broken file ACLs).
     if (-not $PortableUserMode) {
         Set-HardenedInstallDirACLs -Dir $TargetDir
     }
@@ -249,7 +245,6 @@ try {
         Stop-Service -Name "TimeTrackerSvc" -Force -ErrorAction SilentlyContinue
     }
 
-    # Wait briefly for processes in $TargetDir to exit cleanly, then ensure file locks are released.
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
         $prefix = $TargetDir.ToLowerInvariant() + "\"

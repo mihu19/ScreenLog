@@ -135,7 +135,6 @@ func TestDisplayZoneAndDailySummaryBoundaries(t *testing.T) {
 		}
 	}
 
-	// Verify GetDailySummaries groups sessions by DisplayZone local calendar day.
 	dbPath := filepath.Join(t.TempDir(), "tz_activity.db")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -143,8 +142,6 @@ func TestDisplayZoneAndDailySummaryBoundaries(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Pick a timestamp at 23:30 UTC yesterday:
-	// In UTC+2 this is 01:30 on today's UTC date; in UTC-5 this is 18:30 on yesterday's UTC date.
 	nowUTC := time.Now().UTC()
 	boundary := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC).Add(-30 * time.Minute)
 
@@ -190,7 +187,6 @@ func TestDisplayZoneAndDailySummaryBoundaries(t *testing.T) {
 func TestAppNameGroupingAndLegacyBackfill(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
 
-	// Simulate a v1.2.x database created before the app_name column existed.
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open raw sqlite: %v", err)
@@ -230,7 +226,6 @@ func TestAppNameGroupingAndLegacyBackfill(t *testing.T) {
 	}
 	_ = rawDB.Close()
 
-	// Re-open through Store.Open: should migrate app_name and backfill existing rows.
 	st, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open migrated db failed: %v", err)
@@ -256,7 +251,6 @@ func TestAppNameGroupingAndLegacyBackfill(t *testing.T) {
 }
 
 func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
-	// 1. URL sanitization redacts credentials/tokens/fragments while preserving normal URLs.
 	got := SanitizeURL("https://user:pass@app.example.com/callback?code=secret123&token=abc&v=normal#access_token=xyz")
 	if strings.Contains(got, "user:pass") || strings.Contains(got, "secret123") || strings.Contains(got, "abc") || strings.Contains(got, "access_token") {
 		t.Fatalf("SanitizeURL leaked sensitive material: %s", got)
@@ -265,7 +259,6 @@ func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
 		t.Fatalf("SanitizeURL stripped non-sensitive parts: %s", got)
 	}
 
-	// 2. Uncapped CSV/JSON export (>550 sessions) & CSV formula injection neutralization.
 	dbPath := filepath.Join(t.TempDir(), "export_sec.db")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -274,7 +267,7 @@ func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
 	defer st.Close()
 
 	now := time.Now().UTC()
-	for i := 0; i < 550; i++ {
+	for i := range 550 {
 		title := "Normal Window"
 		if i == 0 {
 			title = "=CMD|' /C calc'!A0"
@@ -298,7 +291,6 @@ func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
 	}
 	csvText := csvBuf.String()
 	lines := strings.Split(strings.TrimSpace(csvText), "\n")
-	// 1 header + 550 rows = 551 lines (proves old 500-row silent truncation is fixed).
 	if len(lines) != 551 {
 		t.Fatalf("expected 551 CSV lines (header + 550 rows), got %d", len(lines))
 	}
@@ -306,7 +298,6 @@ func TestSecurityURLSanitizationCSVFormulaAndUncappedExport(t *testing.T) {
 		t.Fatalf("expected CSV formula cell to be neutralized with leading quote")
 	}
 
-	// 3. Persistent rate-limit state round-trip.
 	until := time.Now().Add(30 * time.Second).Truncate(time.Second)
 	st.SaveRateLimit(5, until)
 	f, u := st.LoadRateLimit()

@@ -47,9 +47,7 @@ func TestEngineConsolidationIdleAndNativeBrowserUIA(t *testing.T) {
 	eng := NewEngine(st, cfgMgr, uia)
 
 	t0 := time.Now().UTC().Add(-10 * time.Minute)
-
-	// 1. Multiple identical foreground polls consolidate into ONE session row.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		eng.HandleSnapshot(AgentSnapshot{
 			Window: platform.WindowSnapshot{
 				Timestamp:   t0.Add(time.Duration(i*2) * time.Second),
@@ -61,7 +59,6 @@ func TestEngineConsolidationIdleAndNativeBrowserUIA(t *testing.T) {
 		})
 	}
 
-	// 2. Switch to Chrome -> native Windows UIA extracts URL & page title automatically.
 	t1 := t0.Add(30 * time.Second)
 	eng.HandleSnapshot(AgentSnapshot{
 		Window: platform.WindowSnapshot{
@@ -76,7 +73,6 @@ func TestEngineConsolidationIdleAndNativeBrowserUIA(t *testing.T) {
 		IdleSeconds: 0,
 	})
 
-	// 3. Go IDLE for 190 seconds -> closes Chrome session and opens IDLE session.
 	t2 := t1.Add(220 * time.Second)
 	eng.HandleSnapshot(AgentSnapshot{
 		Window: platform.WindowSnapshot{
@@ -135,7 +131,6 @@ func TestSelfGUIPathExclusionAndSuspendAutoRecovery(t *testing.T) {
 
 	now := time.Now().UTC()
 
-	// 1. Genuine installed screenlog-gui.exe must be excluded.
 	eng.HandleSnapshot(AgentSnapshot{
 		Window: platform.WindowSnapshot{
 			Timestamp:      now.Add(-20 * time.Second),
@@ -146,7 +141,6 @@ func TestSelfGUIPathExclusionAndSuspendAutoRecovery(t *testing.T) {
 		IdleSeconds: 0,
 	})
 
-	// 2. Spoofed binary renamed to screenlog-gui.exe in Downloads MUST be tracked.
 	eng.HandleSnapshot(AgentSnapshot{
 		Window: platform.WindowSnapshot{
 			Timestamp:      now.Add(-10 * time.Second),
@@ -157,7 +151,6 @@ func TestSelfGUIPathExclusionAndSuspendAutoRecovery(t *testing.T) {
 		IdleSeconds: 0,
 	})
 
-	// 3. Spoofed PowerSuspend must auto-clear on active user input (IdleSeconds < 5).
 	eng.HandlePowerEvent(platform.PowerEvent{Timestamp: now.Add(-5 * time.Second), Type: platform.PowerSuspend})
 	eng.HandleSnapshot(AgentSnapshot{
 		Window: platform.WindowSnapshot{
@@ -174,8 +167,7 @@ func TestSelfGUIPathExclusionAndSuspendAutoRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetActivitySessions: %v", err)
 	}
-	foundSpoofed := false
-	foundCode := false
+	var foundSpoofed, foundCode bool
 	for _, s := range sessions {
 		if s.ExecutablePath == realGUI {
 			t.Fatalf("genuine screenlog-gui.exe should not be recorded: %+v", s)

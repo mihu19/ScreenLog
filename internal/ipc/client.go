@@ -14,7 +14,11 @@ import (
 	"timetracker/internal/tracker"
 )
 
-// Client communicates with the local TimeTracker daemon over 127.0.0.1.
+const (
+	headerInternalSecret = "X-TT-Internal-Secret"
+	headerMasterPassword = "X-TT-Master-Password"
+)
+
 type Client struct {
 	baseURL        string
 	internalSecret string
@@ -46,7 +50,6 @@ func (c *Client) Healthy() bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// IsStopping returns true when the local daemon has signaled an authorized shutdown.
 func (c *Client) IsStopping() bool {
 	resp, err := c.httpClient.Get(c.baseURL + "/api/v1/health")
 	if err != nil {
@@ -64,13 +67,13 @@ func (c *Client) IsStopping() bool {
 
 func (c *Client) SendAgentSnapshot(snap tracker.AgentSnapshot) error {
 	return c.postJSON("/api/v1/agent/snapshot", snap, map[string]string{
-		"X-TT-Internal-Secret": c.internalSecret,
+		headerInternalSecret: c.internalSecret,
 	})
 }
 
 func (c *Client) SendAgentPower(ev platform.PowerEvent) error {
 	return c.postJSON("/api/v1/agent/power", ev, map[string]string{
-		"X-TT-Internal-Secret": c.internalSecret,
+		headerInternalSecret: c.internalSecret,
 	})
 }
 
@@ -81,14 +84,13 @@ func (c *Client) ControlAction(action, masterPassword string) error {
 		return fmt.Errorf("unknown control action %q", action)
 	}
 	return c.postJSON("/api/v1/control/"+action, map[string]string{}, map[string]string{
-		"X-TT-Master-Password": masterPassword,
+		headerMasterPassword: masterPassword,
 	})
 }
 
-// RotatePassword asks the running daemon to rotate the Master Password so its in-memory config updates immediately.
 func (c *Client) RotatePassword(currentPassword, newPassword string) error {
 	return c.postJSON("/api/v1/settings", map[string]string{"new_password": newPassword}, map[string]string{
-		"X-TT-Master-Password": currentPassword,
+		headerMasterPassword: currentPassword,
 	})
 }
 
@@ -99,7 +101,7 @@ func (c *Client) GetStatus(masterPassword string) (map[string]any, error) {
 	}
 	req.Header.Set(LocalGUIHeader, "1")
 	if masterPassword != "" {
-		req.Header.Set("X-TT-Master-Password", masterPassword)
+		req.Header.Set(headerMasterPassword, masterPassword)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

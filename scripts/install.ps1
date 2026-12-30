@@ -1,8 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Deploys ScreenLog (standalone native tracker + minimal local GUI, zero browser extensions) in
-    Hardened Windows Service Mode (Admin) or Portable User Mode, pinning an unremovable Desktop shortcut.
+    Deploys ScreenLog in Hardened Windows Service Mode (Admin) or Portable User Mode.
 #>
 [CmdletBinding()]
 param(
@@ -61,7 +60,8 @@ function Invoke-SystemTool {
     try {
         $out = & $ExePath @ArgsList 2>&1
         $code = $LASTEXITCODE
-    } finally {
+    }
+    finally {
         $ErrorActionPreference = $prev
     }
     if ($code -ne 0) {
@@ -88,7 +88,7 @@ function Set-HardenedDirectoryACLs {
     foreach ($c in $children) {
         Invoke-SystemTool -ExePath $TakeownExe -ArgsList @("/F", $c.FullName, "/A")
     }
-    # Apply /inheritance:r + (OI)(CI) strictly to the parent directory (NEVER with /T on files).
+    # Apply /inheritance:r + (OI)(CI) only to the directory, never /T onto files.
     if ($AllowUsersReadExecute) {
         Invoke-SystemIcacls @($Dir, "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX")
     } else {
@@ -119,8 +119,8 @@ function New-ProtectedDesktopShortcut {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Refusing to follow reparse point at desktop shortcut: $ShortcutPath"
         }
-        & $IcaclsExe $ShortcutPath /L /remove:d "*S-1-5-32-545" 2>$null | Out-Null
         $userSid = "*" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & $IcaclsExe $ShortcutPath /L /remove:d "*S-1-5-32-545" 2>$null | Out-Null
         & $IcaclsExe $ShortcutPath /L /remove:d $userSid 2>$null | Out-Null
         & $IcaclsExe $ShortcutPath /L /reset 2>$null | Out-Null
         Set-ItemProperty -LiteralPath $ShortcutPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
@@ -180,8 +180,7 @@ if ($PortableUserMode) {
     }
     Set-ItemProperty -Path $RunKey -Name "TimeTracker" -Value $CmdVal
 
-    $DesktopPath = [Environment]::GetFolderPath("Desktop")
-    $ShortcutPath = Join-Path $DesktopPath "ScreenLog.lnk"
+    $ShortcutPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "ScreenLog.lnk"
     if (Test-Path -LiteralPath $SourceGuiExe) {
         New-ProtectedDesktopShortcut -ShortcutPath $ShortcutPath -TargetExe $SourceGuiExe -Arguments "--bind $BindAddr" -ServiceMode $false
     } else {
@@ -203,7 +202,6 @@ if (-not (Test-IsAdmin)) {
 $InstallDir = Assert-SafeDirectoryPath -Path $InstallDir -Label "InstallDir"
 $DataDir = Assert-SafeDirectoryPath -Path $DataDir -Label "DataDir"
 
-# Refuse pre-seeded config.json inside a non-admin-owned DataDir (blocks pre-creation hijack).
 $ExistingCfg = Join-Path $DataDir "config.json"
 if ((Test-Path -LiteralPath $ExistingCfg) -and (-not (Test-OwnedByAdminOrSystem -Path $DataDir) -or -not (Test-OwnedByAdminOrSystem -Path $ExistingCfg))) {
     throw "Security error: existing $DataDir or config.json is not owned by Administrators/SYSTEM. Remove it manually before installing."
@@ -213,7 +211,6 @@ Write-Host "[1/6] Preparing & hardening directories ($InstallDir, $DataDir)..." 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 
-# Reclaim NTFS ownership and lock ACLs with locale-independent SIDs and /L BEFORE copying/setup.
 Set-HardenedDirectoryACLs -Dir $InstallDir -AllowUsersReadExecute $true
 Set-HardenedDirectoryACLs -Dir $DataDir -AllowUsersReadExecute $false
 
@@ -222,7 +219,9 @@ if (Test-Path -LiteralPath $SourceGuiExe) {
     Copy-Item -Force -LiteralPath $SourceGuiExe -Destination (Join-Path $InstallDir "screenlog-gui.exe")
 }
 $UninstSrc = Join-Path $SourceRoot "uninstall.ps1"
-if (Test-Path -LiteralPath $UninstSrc) { Copy-Item -Force -LiteralPath $UninstSrc -Destination (Join-Path $InstallDir "uninstall.ps1") }
+if (Test-Path -LiteralPath $UninstSrc) {
+    Copy-Item -Force -LiteralPath $UninstSrc -Destination (Join-Path $InstallDir "uninstall.ps1")
+}
 
 $InstalledExe = Join-Path $InstallDir "timetracker.exe"
 $InstalledGuiExe = Join-Path $InstallDir "screenlog-gui.exe"

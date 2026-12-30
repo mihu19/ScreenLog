@@ -24,14 +24,12 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Data directory forwarded to timetracker.exe")
 	flag.Parse()
 
-	// Silent launcher modes: because screenlog-gui.exe uses the Windows GUI subsystem (-H=windowsgui),
-	// launching logon tasks through it guarantees zero black terminal window or flash on boot/restart.
+	// Built with -H=windowsgui so logon tasks can spawn background workers without a console flash.
 	if *runAgent || *runStart {
 		exe, err := os.Executable()
 		if err != nil {
 			os.Exit(1)
 		}
-		trackerExe := filepath.Join(filepath.Dir(exe), "timetracker.exe")
 		sub := "agent"
 		if *runStart {
 			sub = "start"
@@ -40,7 +38,7 @@ func main() {
 		if *dataDir != "" {
 			args = append(args, "--data-dir", *dataDir)
 		}
-		if _, err := platform.SpawnHiddenDetached(trackerExe, args...); err != nil {
+		if _, err := platform.SpawnHiddenDetached(filepath.Join(filepath.Dir(exe), "timetracker.exe"), args...); err != nil {
 			os.Exit(1)
 		}
 		return
